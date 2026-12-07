@@ -749,7 +749,10 @@ in
       // lib.optionalAttrs hasLibrary {
         inherit reusableRootLib;
       };
-      testsDrv = build.override { buildTests = true; };
+      testsDrv = build.override {
+        buildTests = true;
+        compileRootLib = false;
+      };
     in
     {
       inherit packageId;
@@ -761,9 +764,10 @@ in
       # Compile and link every production target, but retain only a small
       # success verdict and direct dependency references.
       verify = build.override terminalOverride;
-      # Compile tests with dev-dependencies wired in. Equivalent to
-      # `.build.override { buildTests = true; }` — buildRustCrate folds
-      # devDependencies into the --extern set only when buildTests is set.
+      # Compile tests with dev-dependencies wired in: `.build.override
+      # { buildTests = true; }`, compiling the normal library only when a bin
+      # or integration test links it. buildRustCrate folds devDependencies into
+      # the --extern set only when buildTests is set.
       buildTests = testsDrv;
       # Compile and link every test target with effective dev-dependencies,
       # but do not retain the terminal executables.
@@ -814,13 +818,14 @@ in
         workspaceSrc = src;
       };
       # Documentation tests (`cargo test --doc`). Sibling to buildTests /
-      # nextestRun: builds on the buildTests variant so the lib rlib and every
-      # dependency (dev-dependencies included) are already in the sandbox, then
-      # runs `rustdoc --test` against the member's lib as an extra build step,
-      # reusing the exact externs / features / edition / build-script cfgs that
-      # compiled the crate. The build fails iff a doctest fails. A member with
-      # no lib target is a no-op, matching `cargo test --doc`.
-      doctest = testsDrv.overrideAttrs (old: {
+      # nextestRun: builds on a test build that always compiles the normal
+      # library, so the lib rlib and every dependency (dev-dependencies
+      # included) are already in the sandbox, then runs `rustdoc --test`
+      # against the member's lib as an extra build step, reusing the exact
+      # externs / features / edition / build-script cfgs that compiled the
+      # crate. The build fails iff a doctest fails. A member with no lib target
+      # is a no-op, matching `cargo test --doc`.
+      doctest = (build.override { buildTests = true; }).overrideAttrs (old: {
         name = "${name}-doctest";
         postBuild = (old.postBuild or "") + ''
           build-rust-crate doctest
