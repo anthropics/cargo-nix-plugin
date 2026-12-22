@@ -753,8 +753,13 @@ fn find_lock_dep_by_name_and_req<'a>(
             match found {
                 None => found = Some(pkg),
                 Some(first) if std::ptr::eq(first, pkg) => {}
-                // From one registry or repository: the first listed.
-                Some(first) if first.source.is_some() && first.source == pkg.source => {}
+                // From one registry or repository: the first listed, unless that
+                // is in range only with its pre-release stripped.
+                Some(first) if first.source.is_some() && first.source == pkg.source => {
+                    if req.matches(&v) && !first.version.parse().is_ok_and(|v| req.matches(&v)) {
+                        found = Some(pkg);
+                    }
+                }
                 Some(first) => {
                     return Err(format!(
                         "{name} {} and {name} {} both satisfy the requirement \"{req}\" and come \
@@ -993,6 +998,21 @@ dependencies = [
 
         let err = parse_lock_packages(&lock.replacen("[[package]]", "[root]", 1)).unwrap_err();
         assert!(err.contains("[root]"), "{err}");
+    }
+
+    #[test]
+    fn a_release_in_range_comes_before_a_pre_release_out_of_range() {
+        let packages = parse_lock_packages(
+            "[[package]]\nname = 'foo'\nversion = '1.0.0-rc'\nsource = 'git+https://x#a'\n\
+             [[package]]\nname = 'foo'\nversion = '2.0.0'\nsource = 'git+https://x#a'\n",
+        )
+        .unwrap();
+        let refs = ["foo 1.0.0-rc".to_string(), "foo 2.0.0".to_string()];
+        for (req, expected) in [(">=1", "2.0.0"), ("=1.0.0-rc", "1.0.0-rc")] {
+            let req = semver::VersionReq::parse(req).unwrap();
+            let got = find_lock_dep_by_name_and_req("foo", &req, &refs, &packages);
+            assert_eq!(got.unwrap().unwrap().version, expected);
+        }
     }
 
     /// An index dep whose version req doesn't match any lockfile entry
