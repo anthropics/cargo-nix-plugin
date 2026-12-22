@@ -475,7 +475,7 @@ pub fn resolve_from_lockfile(
     let root = workspace
         .root_package
         .as_ref()
-        .map(|p| short_id.get(&p.name, &p.version));
+        .and_then(|p| workspace_members.get(&p.name).cloned());
 
     Ok(WorkspaceResult {
         api_level: crate::resolve::API_LEVEL,
@@ -1810,6 +1810,30 @@ dependencies = ["leaf"]
             let result = resolve(root, "1.0.1").unwrap();
             assert!(local_dir(&result, "twin").ends_with("/real"));
         }
+    }
+
+    #[test]
+    fn the_root_is_the_root_package_where_the_lockfile_lags_behind_its_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (ws, checkout) = (tmp.path().join("ws"), tmp.path().join("checkout"));
+        for dir in [&ws, &checkout] {
+            write_crate(dir, "[package]\nname = 'app'\nversion = '2.0.0'\n");
+        }
+        let result = resolve_from_lockfile(
+            &ws,
+            "[[package]]\nname = 'app'\nversion = '1.0.0'\n\
+             [[package]]\nname = 'app'\nversion = '2.0.0'\nsource = 'git+https://x#a'\n",
+            tmp.path(),
+            "sparse+https://index.crates.io/",
+            &Default::default(),
+            &linux_target(),
+            &[],
+            false,
+            &HashMap::from([("https://x#a".to_string(), checkout)]),
+            false,
+        )
+        .unwrap();
+        assert_eq!(result.root.as_deref(), Some("app 1.0.0"));
     }
 
     /// A second directory of a name is kept, and the walk stops there.
