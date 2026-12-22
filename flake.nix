@@ -36,17 +36,17 @@
       # under pkgs.nixVersions. Track what the locked nixpkgs still ships;
       # nixpkgs aggressively removes EOL nix releases.
       nixVersions = {
-        "2_30" = {
-          components = "nixComponents_2_30";
-          binary = "nix_2_30";
-        };
-        "2_31" = {
-          components = "nixComponents_2_31";
-          binary = "nix_2_31";
-        };
         "2_34" = {
           components = "nixComponents_2_34";
           binary = "nix_2_34";
+        };
+        "2_35" = {
+          components = "nixComponents_2_35";
+          binary = "nix_2_35";
+        };
+        "2_36" = {
+          components = "nixComponents_2_36";
+          binary = "nix_2_36";
         };
         # Pre-release: catches plugin ABI breaks before the next stable
         # nix release lands. Expected to break occasionally on nixpkgs bumps.
