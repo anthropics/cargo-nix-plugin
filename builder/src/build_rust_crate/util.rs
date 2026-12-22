@@ -56,6 +56,16 @@ pub fn echo_cmd(cmd: &Command) {
     eprintln!(" {prog} {}", args.join(" "));
 }
 
+/// Fail early if a manifest names a source file that is missing. rustc would
+/// too, but the wording of its error changes between versions.
+pub fn require_source(path: &str) -> Result<(), Box<dyn std::error::Error>> {
+    if std::path::Path::new(path).exists() {
+        Ok(())
+    } else {
+        Err(format!("source file {path} does not exist").into())
+    }
+}
+
 /// Run a command, printing it if verbose. Exits on failure.
 pub fn run_cmd(cmd: &mut Command, verbose: bool) -> Result<(), Box<dyn std::error::Error>> {
     inherit_jobserver(cmd);

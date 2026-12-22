@@ -469,6 +469,8 @@ fn parse_member_manifest(
     let build_script = match pkg.get("build") {
         Some(toml::Value::Boolean(true)) => Some("build.rs".to_string()),
         Some(toml::Value::Boolean(false)) => None,
+        // "false" means no build script to the builder
+        Some(toml::Value::String(s)) if s == "false" => Some("./false".to_string()),
         Some(toml::Value::String(s)) => Some(s.clone()),
         _ => {
             // Auto-detect: if build.rs exists, use it

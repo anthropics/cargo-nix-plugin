@@ -211,6 +211,8 @@ pub fn run(config: &mut BuildConfig) -> Result<(), Box<dyn std::error::Error>> {
         let mut env = base_env.clone();
         env.insert("OUT_DIR".into(), abs_out_dir.clone());
 
+        super::util::require_source(&script)?;
+
         // Compile build script (CARGO_PKG_* needed at compile time too for env!()).
         let mut cmd = Command::new("rustc");
         cmd.envs(&env);
@@ -700,6 +702,20 @@ fn collect_link_flags(
     Ok(())
 }
 
+/// Like cargo, fold `dir/..` out of a manifest's path by its text, even if
+/// `dir` is a link or does not exist.
+fn fold_parent_dirs(path: &str) -> String {
+    let mut folded = PathBuf::new();
+    for part in Path::new(path).components() {
+        if part == std::path::Component::ParentDir && folded.file_name().is_some() {
+            folded.pop();
+        } else {
+            folded.push(part);
+        }
+    }
+    folded.to_string_lossy().into_owned()
+}
+
 fn write_flags(path: &str, flags: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut content = flags.join("\n");
     if !content.is_empty() {
@@ -814,11 +830,14 @@ pub fn detect_cargo_toml_info(config: &mut BuildConfig) {
     let Ok(content) = fs::read_to_string("Cargo.toml") else {
         return;
     };
-    let Ok(doc) = toml::from_str::<toml::Value>(&content) else {
-        return;
-    };
+    // Cargo accepts some TOML that does not fit a `toml::Value`. Going on without
+    // the manifest would build files that it leaves out.
+    let doc = toml::from_str::<toml::Value>(&content).unwrap_or_else(|e| {
+        eprintln!("error: failed to parse Cargo.toml: {}", e.message());
+        std::process::exit(1);
+    });
 
-    let pkg = doc.get("package");
+    let pkg = doc.get("package").or_else(|| doc.get("project"));
 
     // Resolve `{ workspace = true }` against the nearest [workspace.package]
     // (only matters for path/git deps; registry tarballs are normalised).
@@ -912,8 +931,9 @@ pub fn detect_cargo_toml_info(config: &mut BuildConfig) {
     if config.build.is_empty() {
         match pkg.and_then(|p| p.get("build")) {
             Some(v) if v.as_bool() == Some(false) => config.build = "false".into(),
-            Some(v) if v.as_str().is_some_and(|p| Path::new(p).exists()) => {
-                config.build = v.as_str().unwrap().to_string();
+            // build.rs is found without being named, and an override may delete it.
+            Some(toml::Value::String(p)) if p != "build.rs" => {
+                config.build = p.clone();
             }
             _ => {}
         }
@@ -929,6 +949,14 @@ pub fn detect_cargo_toml_info(config: &mut BuildConfig) {
     {
         config.lib_path = p.to_string();
     }
+    // A path that folds to "false" is a file, not "no build script".
+    if config.build != "false" {
+        config.build = match fold_parent_dirs(&config.build) {
+            file if file == "false" => "./false".into(),
+            path => path,
+        };
+    }
+    config.lib_path = fold_parent_dirs(&config.lib_path);
 
     // lib.name: drv defaults libName=crateName, so treat that as unset.
     if config.lib_name.is_empty() || config.lib_name == config.crate_name {
