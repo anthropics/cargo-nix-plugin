@@ -69,7 +69,10 @@ pub fn resolve_crates_io_index(
     }
     match discover_crates_io_replacement(workspace_root, cargo_home, &env) {
         SourceReplacement::Registry(url) => {
-            debug_log!("cargo-nix: using crates.io replacement from .cargo/config.toml: {url}");
+            debug_log!(
+                "cargo-nix: using crates.io replacement from .cargo/config.toml: {}",
+                redacted(&url)
+            );
             normalize_index_url(&url)
         }
         SourceReplacement::Unsupported { kind } => {
@@ -186,7 +189,10 @@ impl RegistryReplacements {
     pub fn note_for(&self, source: Option<&str>) -> String {
         match source {
             Some(own) if self.index_for(own).is_some() => {
-                format!(" (read in place of '{own}', by replace-with in cargo's configuration)")
+                format!(
+                    " (read in place of '{}', by replace-with in cargo's configuration)",
+                    redacted(own)
+                )
             }
             _ => String::new(),
         }
@@ -222,10 +228,12 @@ impl RegistryReplacements {
     /// over: an error that mentions it is most likely about crates.io.
     pub fn note_in(&self, mut error: String, crates_io_index: &str) -> String {
         for (own, instead) in &self.followed {
-            if instead != crates_io_index && error.contains(instead.as_str()) {
+            let shown_instead = redacted(instead);
+            if instead != crates_io_index && error.contains(&shown_instead) {
                 error += &format!(
-                    "; note: '{instead}' is read in place of '{own}', \
-                     by replace-with in cargo's configuration"
+                    "; note: '{shown_instead}' is read in place of '{}', \
+                     by replace-with in cargo's configuration",
+                    redacted(own)
                 );
             }
         }
@@ -245,7 +253,11 @@ pub fn resolve_registry_replacements(
         crate::cargo_config::discover_registry_replacements(workspace_root, cargo_home, &env);
     let replacements = RegistryReplacements::new(tables, crates_io_index);
     for (own, instead) in &replacements.followed {
-        debug_log!("cargo-nix: using replacement from cargo's configuration for {own}: {instead}");
+        debug_log!(
+            "cargo-nix: using replacement from cargo's configuration for {}: {}",
+            redacted(own),
+            redacted(instead)
+        );
     }
     replacements
 }
@@ -317,6 +329,77 @@ pub fn normalize_index_url(url: &str) -> String {
     out
 }
 
+/// Where a login written into `url` (`https://user:password@host/`) starts
+/// and ends, the `@` excluded.
+///
+/// It ends at the *last* `@` of the whole string, not where a URL parser
+/// would end the authority, so a password that holds a `/`, `?`, `#` or `@`
+/// is covered whole. It starts after cargo's `sparse+`, `registry+` or `git+`
+/// marker and after a `scheme://`, if what stands there is a plain word.
+fn login_span(url: &str) -> Option<std::ops::Range<usize>> {
+    let at = url.rfind('@')?;
+    let marker = ["sparse+", "registry+", "git+"]
+        .iter()
+        .find(|m| url.starts_with(**m))
+        .map_or(0, |m| m.len());
+    let start = match url[marker..at].find("://") {
+        Some(i)
+            if url[marker..marker + i]
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric()) =>
+        {
+            marker + i + 3
+        }
+        _ => marker,
+    };
+    Some(start..at)
+}
+
+/// `url` as messages and logs show it: a login written into it is replaced by
+/// `***`. A URL whose only `@` is in its path or query loses the text before
+/// that `@` too, which is the safe way to be wrong.
+pub fn redacted(url: &str) -> String {
+    match login_span(url) {
+        Some(login) => format!("{}***{}", &url[..login.start], &url[login.end..]),
+        None => url.to_owned(),
+    }
+}
+
+/// A registry index URL as the functions below pass it around. Formatting one
+/// (`{url}`) gives its [`redacted`] form, so no message that formats the URL
+/// can show a login; [`raw`](Self::raw) is for the request, the cache key and
+/// the cache directory's name.
+#[derive(Clone, Copy)]
+struct RegistryUrl<'a>(&'a str);
+
+impl<'a> RegistryUrl<'a> {
+    fn raw(self) -> &'a str {
+        self.0
+    }
+
+    /// Another module's or library's error as text, with this URL's login
+    /// hidden in it. Some quote the URL they were given; some name a path in
+    /// the index cache, whose directory tame-index calls after whatever
+    /// precedes the URL's first `:`, which is the user of a `user:password@`.
+    fn hide_login_in(self, error: impl std::fmt::Display) -> String {
+        let text = error.to_string();
+        let Some(login) = login_span(self.0).filter(|login| !login.is_empty()) else {
+            return text;
+        };
+        let text = text.replace(&self.0[login.start..=login.end], "***@");
+        match tame_index::utils::url_to_local_dir(self.0, true) {
+            Ok(dir) => text.replace(&dir.dir_name, "***"),
+            Err(_) => text,
+        }
+    }
+}
+
+impl std::fmt::Display for RegistryUrl<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&redacted(self.0))
+    }
+}
+
 /// Compute the on-disk index directory for a given registry URL.
 ///
 /// Cargo stores index caches under
@@ -327,8 +410,8 @@ pub fn normalize_index_url(url: &str) -> String {
 /// a host (e.g. an Artifactory instance serving both a crates.io mirror
 /// and an internal registry under different paths), which is worse than
 /// missing a pre-1.85 cache we don't care about.
-fn find_index_dir(cargo_home: &Path, url: &str) -> Option<std::path::PathBuf> {
-    let dir = tame_index::utils::url_to_local_dir(url, true).ok()?;
+fn find_index_dir(cargo_home: &Path, url: RegistryUrl) -> Option<std::path::PathBuf> {
+    let dir = tame_index::utils::url_to_local_dir(url.raw(), true).ok()?;
     let path = cargo_home.join("registry").join("index").join(dir.dir_name);
     path.is_dir().then_some(path)
 }
@@ -340,7 +423,7 @@ fn find_index_dir(cargo_home: &Path, url: &str) -> Option<std::path::PathBuf> {
 /// `url` is the index URL, e.g. `"sparse+https://index.crates.io/"`.
 /// Returns all versions of the crate. Use [`find_version`] to pick one.
 pub fn lookup_crate(cargo_home: &Path, url: &str, name: &str) -> Result<IndexKrate, String> {
-    lookup_crate_inner(cargo_home, url, name, |_| true)
+    lookup_crate_inner(cargo_home, RegistryUrl(url), name, |_| true)
 }
 
 /// Look up a specific version of a crate.
@@ -358,6 +441,7 @@ pub fn lookup_version(
     name: &str,
     version: &str,
 ) -> Result<IndexVersion, String> {
+    let url = RegistryUrl(url);
     let krate = lookup_crate_inner(cargo_home, url, name, |k| {
         find_version(k, version).is_some()
     })?;
@@ -371,7 +455,7 @@ pub fn lookup_version(
 /// a remote fetch as the last resort.
 fn lookup_crate_inner(
     cargo_home: &Path,
-    url: &str,
+    url: RegistryUrl,
     name: &str,
     fresh: impl Fn(&IndexKrate) -> bool,
 ) -> Result<IndexKrate, String> {
@@ -557,7 +641,10 @@ const PREFETCH_WORKERS: usize = 32;
 /// Per-URL SparseIndex cache. Creating one hashes the URL and mkdirs the
 /// cache path — cheap, but doing it once per fetched crate adds up when
 /// the prefetch pool is hammering the same registry.
-fn index_for_url(cargo_home: &Path, url: &str) -> Result<std::sync::Arc<SparseIndex>, String> {
+fn index_for_url(
+    cargo_home: &Path,
+    url: RegistryUrl,
+) -> Result<std::sync::Arc<SparseIndex>, String> {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex, OnceLock};
 
@@ -565,7 +652,10 @@ fn index_for_url(cargo_home: &Path, url: &str) -> Result<std::sync::Arc<SparseIn
     static CACHE: OnceLock<IndexCache> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
 
-    let key = (cargo_home.to_string_lossy().into_owned(), url.to_string());
+    let key = (
+        cargo_home.to_string_lossy().into_owned(),
+        url.raw().to_string(),
+    );
     if let Some(idx) = cache.lock().unwrap().get(&key) {
         return Ok(idx.clone());
     }
@@ -574,7 +664,7 @@ fn index_for_url(cargo_home: &Path, url: &str) -> Result<std::sync::Arc<SparseIn
     // Pin a cargo version so tame-index doesn't exec `cargo -V` (not available
     // in the nix sandbox). 1.85+ uses the stable dir hash scheme.
     let mk_location = || tame_index::index::IndexLocation {
-        url: tame_index::index::IndexUrl::from(url),
+        url: tame_index::index::IndexUrl::from(url.raw()),
         root: tame_index::index::IndexPath::UserSpecified(tame_index::PathBuf::from(
             cargo_home.to_string_lossy().as_ref(),
         )),
@@ -585,9 +675,10 @@ fn index_for_url(cargo_home: &Path, url: &str) -> Result<std::sync::Arc<SparseIn
     // create_dir_confined, so never through a symbolic link below the cargo
     // home; a directory that would need one is left unmade, and
     // write_cache_atomic then skips each entry (reported once per process).
-    let (cache_dir, _url) = mk_location()
-        .into_parts()
-        .map_err(|e| format!("failed to compute index path for '{url}': {e}"))?;
+    let (cache_dir, _url) = mk_location().into_parts().map_err(|e| {
+        let e = url.hide_login_in(e);
+        format!("failed to compute index path for '{url}': {e}")
+    })?;
     match create_dir_confined(cargo_home, cache_dir.as_std_path()) {
         // ErrorKind::Other is the helper's own refusal (the standard library
         // never gives an error of that kind); any other mkdir error still fails
@@ -597,10 +688,10 @@ fn index_for_url(cargo_home: &Path, url: &str) -> Result<std::sync::Arc<SparseIn
         _ => {}
     }
 
-    let idx = Arc::new(
-        SparseIndex::new(mk_location())
-            .map_err(|e| format!("failed to create sparse index for '{url}': {e}"))?,
-    );
+    let idx = Arc::new(SparseIndex::new(mk_location()).map_err(|e| {
+        let e = url.hide_login_in(e);
+        format!("failed to create sparse index for '{url}': {e}")
+    })?);
     cache.lock().unwrap().insert(key, idx.clone());
     Ok(idx)
 }
@@ -633,7 +724,7 @@ fn fetch_one(
     agent: &ureq::Agent,
     cargo_home: &Path,
     sparse_index: &SparseIndex,
-    url: &str,
+    url: RegistryUrl,
     name: &str,
 ) -> Result<Option<IndexKrate>, String> {
     retry_with_backoff(name, || {
@@ -655,7 +746,7 @@ fn do_fetch_one(
     agent: &ureq::Agent,
     cargo_home: &Path,
     sparse_index: &SparseIndex,
-    url: &str,
+    url: RegistryUrl,
     name: &str,
 ) -> Result<Option<IndexKrate>, FetchError> {
     let krate_name = KrateName::crates_io(name)
@@ -663,7 +754,10 @@ fn do_fetch_one(
 
     let req = sparse_index
         .make_remote_request(krate_name, None, &FileLock::unlocked())
-        .map_err(|e| FetchError::Permanent(format!("failed to build request for '{name}': {e}")))?;
+        .map_err(|e| {
+            let e = url.hide_login_in(e);
+            FetchError::Permanent(format!("failed to build request for '{name}': {e}"))
+        })?;
     let (parts, _) = req.into_parts();
     let uri = parts.uri.to_string();
 
@@ -735,7 +829,9 @@ fn do_fetch_one(
     // once per process, since a cargo home whose `registry` is a symlink
     // refuses every entry; any other failure is reported for each entry.
     if let Err(e) = write_cache_atomic(cargo_home, sparse_index, krate_name, &body, &revision) {
-        if e.kind() != std::io::ErrorKind::Other {
+        let kind = e.kind();
+        let e = url.hide_login_in(e);
+        if kind != std::io::ErrorKind::Other {
             eprintln!("cargo-nix: warning: failed to cache index entry for '{name}': {e}");
         } else if !CONFINED_WRITE_REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
             eprintln!(
@@ -752,11 +848,21 @@ fn do_fetch_one(
 /// One unit of work for [`prefetch_index`]: fetch the index entry for
 /// `name` from `url`. `version` is what the lockfile pinned — used only
 /// to decide whether an existing cache entry is fresh enough to skip.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PrefetchJob {
     pub url: String,
     pub name: String,
     pub version: String,
+}
+
+impl std::fmt::Debug for PrefetchJob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PrefetchJob")
+            .field("url", &redacted(&self.url))
+            .field("name", &self.name)
+            .field("version", &self.version)
+            .finish()
+    }
 }
 
 /// Persist a sparse-index response body to tame-index's cache path via a
@@ -1009,9 +1115,12 @@ fn acquire_package_lock(cargo_home: &Path) -> FileLock {
 /// HTTP status is seen) into [`FetchError`]. With `http_status_as_error`
 /// disabled, this never sees `StatusCode` — those are surfaced via
 /// [`classify_status`] from the response path.
-fn classify_ureq_error(e: ureq::Error, name: &str, url: &str) -> FetchError {
+fn classify_ureq_error(e: ureq::Error, name: &str, url: RegistryUrl) -> FetchError {
     use ureq::Error::*;
-    let msg = format!("failed to fetch '{name}' from '{url}': {e}");
+    let msg = format!(
+        "failed to fetch '{name}' from '{url}': {}",
+        url.hide_login_in(&e)
+    );
     match e {
         // Transport-level — almost always transient.
         Io(_) | Timeout(_) | Protocol(_) | ConnectionFailed | HostNotFound | Tls(_)
@@ -1034,7 +1143,12 @@ fn classify_ureq_error(e: ureq::Error, name: &str, url: &str) -> FetchError {
 ///
 /// 5xx and 429 are retryable; on 429/503 we look for `Retry-After` and
 /// pass it to the backoff loop. Other 4xx are permanent.
-fn classify_status(status: u16, headers: &http::HeaderMap, name: &str, url: &str) -> FetchError {
+fn classify_status(
+    status: u16,
+    headers: &http::HeaderMap,
+    name: &str,
+    url: RegistryUrl,
+) -> FetchError {
     let msg = format!("HTTP {status} fetching '{name}' from '{url}'");
     match status {
         429 | 503 => {
@@ -1247,7 +1361,7 @@ pub fn prefetch_index(cargo_home: &Path, jobs: &[PrefetchJob]) -> Result<Prefetc
     // main thread before workers touch them, so there's no mkdir race.
     let urls: std::collections::BTreeSet<&str> = pending.iter().map(|(u, _)| u.as_str()).collect();
     for url in &urls {
-        let _ = index_for_url(cargo_home, url);
+        let _ = index_for_url(cargo_home, RegistryUrl(url));
     }
 
     let start = std::time::Instant::now();
@@ -1264,7 +1378,8 @@ pub fn prefetch_index(cargo_home: &Path, jobs: &[PrefetchJob]) -> Result<Prefetc
                 let Some((url, name)) = queue.lock().unwrap().next() else {
                     return;
                 };
-                let idx = match index_for_url(cargo_home, &url) {
+                let url = RegistryUrl(&url);
+                let idx = match index_for_url(cargo_home, url) {
                     Ok(idx) => idx,
                     Err(e) => {
                         *last_err.lock().unwrap() =
@@ -1272,11 +1387,11 @@ pub fn prefetch_index(cargo_home: &Path, jobs: &[PrefetchJob]) -> Result<Prefetc
                         continue;
                     }
                 };
-                match fetch_one(agent, cargo_home, &idx, &url, &name) {
+                match fetch_one(agent, cargo_home, &idx, url, &name) {
                     Ok(krate) => {
                         ok_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         if let Some(krate) = krate {
-                            let key = (url, name);
+                            let key = (url.raw().to_owned(), name);
                             fetched.lock().unwrap().insert(key, krate);
                         }
                     }
@@ -1323,7 +1438,7 @@ pub fn is_cached(cargo_home: &Path, url: &str, name: &str, version: &str) -> boo
     let Ok(krate_name) = KrateName::crates_io(name) else {
         return false;
     };
-    cached_in_existing_dir(cargo_home, url, krate_name)
+    cached_in_existing_dir(cargo_home, RegistryUrl(url), krate_name)
         .is_some_and(|k| find_version(&k, version).is_some())
 }
 
@@ -1333,12 +1448,12 @@ pub fn is_cached(cargo_home: &Path, url: &str, name: &str, version: &str) -> boo
 /// nix store.
 fn cached_in_existing_dir(
     cargo_home: &Path,
-    url: &str,
+    url: RegistryUrl,
     krate_name: KrateName<'_>,
 ) -> Option<IndexKrate> {
     let exact_path = find_index_dir(cargo_home, url)?;
     let location = tame_index::index::IndexLocation {
-        url: tame_index::index::IndexUrl::from(url),
+        url: tame_index::index::IndexUrl::from(url.raw()),
         root: tame_index::index::IndexPath::Exact(tame_index::PathBuf::from(
             exact_path.to_string_lossy().as_ref(),
         )),
@@ -1710,7 +1825,7 @@ index = "https://git.example/index"
             r#"{{"name":"leaf","vers":"1.0.0","deps":[],"cksum":"{zeros}","features":{{}},"yanked":false}}"#
         );
         for url in [own, mirror] {
-            let index = index_for_url(&home, url).unwrap();
+            let index = index_for_url(&home, RegistryUrl(url)).unwrap();
             let leaf = KrateName::crates_io("leaf").unwrap();
             write_cache_atomic(&home, &index, leaf, entry.as_bytes(), "etag: test").unwrap();
         }
@@ -1842,6 +1957,152 @@ index = "https://git.example/index"
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    /// No replacement whose value holds an `@` is followed. Should one be, it
+    /// is printed masked all the same.
+    #[test]
+    fn notes_on_a_replaced_index_hide_a_login() {
+        let own = "sparse+https://al:0wn/pw@own.example/index/";
+        let replaced = RegistryReplacements {
+            followed: vec![(
+                own.to_string(),
+                "sparse+http://bob:s3/cret@mirror.example/".to_string(),
+            )],
+            ignored: vec![],
+        };
+        assert_eq!(
+            replaced.note_for(Some(own)),
+            " (read in place of 'sparse+https://***@own.example/index/', \
+             by replace-with in cargo's configuration)"
+        );
+        assert_eq!(
+            replaced.note_in(
+                "no 'leaf' in 'sparse+http://***@mirror.example/'".to_string(),
+                CRATES_IO_SPARSE_URL
+            ),
+            "no 'leaf' in 'sparse+http://***@mirror.example/'; note: \
+             'sparse+http://***@mirror.example/' is read in place of \
+             'sparse+https://***@own.example/index/', by replace-with in cargo's configuration"
+        );
+    }
+
+    #[test]
+    fn redacted_hides_a_login() {
+        for (url, shown) in [
+            (CRATES_IO_SPARSE_URL, CRATES_IO_SPARSE_URL),
+            (
+                "sparse+https://bob:s3cret@mirror.example/index/",
+                "sparse+https://***@mirror.example/index/",
+            ),
+            (
+                "https://s3cret@mirror.example:8081/",
+                "https://***@mirror.example:8081/",
+            ),
+            (
+                "git+https://bob:s3cret@git.example/repo?branch=x#0123abcd",
+                "git+https://***@git.example/repo?branch=x#0123abcd",
+            ),
+            // a password with characters that would end the authority
+            (
+                "registry+https://bob:s3/c?r#e@t@mirror.example/",
+                "registry+https://***@mirror.example/",
+            ),
+            // no scheme, or only something that resembles one
+            ("bob:s3cret@mirror.example/", "***@mirror.example/"),
+            (
+                "sparse+bob:s3cret@mirror.example/",
+                "sparse+***@mirror.example/",
+            ),
+            ("bob:s3://cret@mirror.example/", "***@mirror.example/"),
+            (
+                "bob:s3cret@mirror.example/?next=https://x/",
+                "***@mirror.example/?next=https://x/",
+            ),
+            // an `@` that is no login's: more is hidden than need be
+            ("https://mirror.example/?mail=a@b", "https://***@b"),
+        ] {
+            assert_eq!(redacted(url), shown);
+        }
+    }
+
+    /// The errors of the public lookups, every status class, and the libraries'
+    /// errors that quote the URL, each with a login in the index URL.
+    #[test]
+    fn messages_hide_a_login_in_the_index_url() {
+        let tmp = tempfile::tempdir().unwrap();
+        // 0.0.0.0:1 refuses connections without leaving the sandbox.
+        let raw = "sparse+http://bob:s3cret@0.0.0.0:1/";
+        let url = RegistryUrl(raw);
+        let job = PrefetchJob {
+            url: raw.into(),
+            name: "serde".into(),
+            version: "1.0.228".into(),
+        };
+        let text = |e| match e {
+            FetchError::Retryable { msg, .. } | FetchError::Permanent(msg) => msg,
+        };
+
+        let mut messages = vec![
+            lookup_crate(tmp.path(), raw, "serde").unwrap_err(),
+            lookup_version(tmp.path(), raw, "serde", "1.0.228").unwrap_err(),
+            prefetch_index(tmp.path(), std::slice::from_ref(&job)).unwrap_err(),
+            format!("{job:?}"),
+            // libraries' errors that quote the URL they were given
+            index_for_url(tmp.path(), RegistryUrl("sparse+bob:s3cret@mirror.example/"))
+                .err()
+                .unwrap(),
+            index_for_url(
+                tmp.path(),
+                RegistryUrl("sparse+HTTPS://bob:s3cret@mirror.example/"),
+            )
+            .err()
+            .unwrap(),
+            text(classify_ureq_error(
+                ureq::Error::BadUri(format!("{} is missing host", &raw["sparse+".len()..])),
+                "serde",
+                url,
+            )),
+        ];
+        for status in [302, 304, 401, 404, 429, 500] {
+            let headers = http::HeaderMap::new();
+            messages.push(text(classify_status(status, &headers, "serde", url)));
+        }
+
+        for msg in messages {
+            assert!(msg.contains("***@"), "{msg}");
+            assert!(!msg.contains("bob") && !msg.contains("s3cret"), "{msg}");
+        }
+    }
+
+    /// tame-index names the cache directory `s3cret-<hash>` for this URL, and
+    /// an error on writing the cache names the path.
+    #[test]
+    fn cache_write_errors_hide_a_token_in_the_user_part() {
+        let tmp = tempfile::tempdir().unwrap();
+        let url = RegistryUrl("sparse+https://s3cret:x-oauth-basic@mirror.example/");
+        let idx = index_for_url(tmp.path(), url).unwrap();
+        let cache = idx
+            .cache()
+            .cache_path(KrateName::crates_io("leaf").unwrap());
+        assert!(cache.as_str().contains("/s3cret-"), "{cache}");
+
+        // a file where `.cache` should be a directory
+        let dot_cache = cache.ancestors().nth(3).unwrap();
+        std::fs::write(dot_cache, "").unwrap();
+        let err = write_cache_atomic(
+            tmp.path(),
+            &idx,
+            KrateName::crates_io("leaf").unwrap(),
+            b"",
+            "Unknown",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("/s3cret-"), "{err}");
+
+        let shown = url.hide_login_in(err);
+        assert!(shown.contains("/registry/index/***/.cache"), "{shown}");
+        assert!(!shown.contains("s3cret"), "{shown}");
+    }
+
     #[test]
     fn test_host_from_url() {
         assert_eq!(
@@ -1959,7 +2220,7 @@ index = "https://git.example/index"
         // Seed via the real write path so the on-disk format is
         // whatever cargo/tame-index expects, not a hand-rolled byte layout.
         let url = CRATES_IO_SPARSE_URL;
-        let idx = index_for_url(&tmp, url).expect("create index");
+        let idx = index_for_url(&tmp, RegistryUrl(url)).expect("create index");
         write_cache_atomic(
             &tmp,
             &idx,
@@ -2100,7 +2361,7 @@ index = "https://git.example/index"
     fn classify_status_304_is_permanent() {
         let h = http::HeaderMap::new();
         assert!(matches!(
-            classify_status(304, &h, "serde", "https://example/"),
+            classify_status(304, &h, "serde", RegistryUrl("https://example/")),
             FetchError::Permanent(_)
         ));
     }

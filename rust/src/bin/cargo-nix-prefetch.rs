@@ -123,9 +123,16 @@ fn main() -> ExitCode {
         jobs.len(),
         lockfile.display()
     );
-    eprintln!("cargo-nix-prefetch: crates.io index → {crates_io_url}");
+    eprintln!(
+        "cargo-nix-prefetch: crates.io index → {}",
+        registry::redacted(&crates_io_url)
+    );
     for (own, instead) in &replaced.followed {
-        eprintln!("cargo-nix-prefetch: replaced index  → {instead} for {own}");
+        eprintln!(
+            "cargo-nix-prefetch: replaced index  → {} for {}",
+            registry::redacted(instead),
+            registry::redacted(own)
+        );
     }
     eprintln!(
         "cargo-nix-prefetch: cache dir       → {}",

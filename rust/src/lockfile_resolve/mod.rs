@@ -180,7 +180,7 @@ pub fn resolve_from_lockfile(
                                 "failed to look up {} {} in index '{}'{}: {e}",
                                 pkg.name,
                                 pkg.version,
-                                url,
+                                registry::redacted(url),
                                 replaced.note_for(pkg.source.as_deref())
                             )
                         })
@@ -199,7 +199,7 @@ pub fn resolve_from_lockfile(
                             "cannot take {} {} from index '{}': {e}",
                             pkg.name,
                             pkg.version,
-                            index_url.as_deref().unwrap_or_default()
+                            registry::redacted(index_url.as_deref().unwrap_or_default())
                         )
                     })?;
             }
@@ -224,13 +224,14 @@ pub fn resolve_from_lockfile(
                     // Git dependency — read its Cargo.toml from the
                     // pre-fetched checkout the Nix wrapper handed us.
                     let key = format!("{url}#{rev}");
+                    let shown_key = registry::redacted(&key);
                     let checkout_path = git_sources.get(&key).ok_or_else(|| {
                         format!(
-                            "git source for {} {} not provided: expected gitSources.\"{key}\" \
+                        "git source for {} {} not provided: expected gitSources.\"{shown_key}\" \
                              to point at a checkout (lib/default.nix should derive this \
                              automatically from Cargo.lock)",
-                            pkg.name, pkg.version,
-                        )
+                        pkg.name, pkg.version,
+                    )
                     })?;
                     let checkout = match git_checkouts.entry(checkout_path.clone()) {
                         Entry::Occupied(e) => e.into_mut(),
@@ -238,7 +239,7 @@ pub fn resolve_from_lockfile(
                     };
                     let member = checkout.find(&pkg.name).ok_or_else(|| {
                         format!(
-                            "package {} not found in git checkout {} ({key})",
+                            "package {} not found in git checkout {} ({shown_key})",
                             pkg.name,
                             checkout_path.display()
                         )
@@ -1191,6 +1192,126 @@ version = "0.1.0"
             windows: false,
             extra_cfgs: vec![],
         }
+    }
+
+    /// Against a fake index: an entry is fetched once even if it can't be
+    /// cached, and a failed lookup doesn't show the login in the index URL.
+    #[test]
+    fn lookups_in_a_fake_index() {
+        use std::io::{Read, Write};
+
+        // A sparse index that knows `leaf 1.0.0` and nothing else.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let served = requests.clone();
+        std::thread::spawn(move || {
+            let line = format!(
+                r#"{{"name":"leaf","vers":"1.0.0","deps":[],"cksum":"{}","features":{{}},"yanked":false}}"#,
+                "0".repeat(64)
+            );
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                served.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = stream.read(&mut [0u8; 4096]);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{line}",
+                    line.len()
+                );
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(ws.join("src/lib.rs"), "").unwrap();
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"root\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [dependencies]\nleaf = \"*\"\n",
+        )
+        .unwrap();
+        let cargo_lock = r#"
+version = 4
+
+[[package]]
+name = "leaf"
+version = "9.9.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "root"
+version = "0.1.0"
+dependencies = ["leaf"]
+"#;
+
+        let cargo_home = tmp.path().join("cargo-home");
+        std::fs::create_dir_all(&cargo_home).unwrap();
+        std::fs::create_dir_all(tmp.path().join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink("../elsewhere", cargo_home.join("registry")).unwrap();
+        let resolve = |cargo_lock: &str| {
+            resolve_from_lockfile(
+                &ws,
+                cargo_lock,
+                &cargo_home,
+                &format!("sparse+http://bob:s3cret@127.0.0.1:{port}/"),
+                &Default::default(),
+                &linux_target(),
+                &[],
+                false,
+                &HashMap::new(),
+                false,
+            )
+        };
+
+        resolve(&cargo_lock.replace("9.9.9", "1.0.0")).unwrap();
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let err = resolve(cargo_lock).unwrap_err();
+        let index = format!("sparse+http://***@127.0.0.1:{port}/");
+        assert_eq!(
+            err,
+            format!(
+                "failed to look up leaf 9.9.9 in index '{index}': \
+                 version 9.9.9 of leaf not found in index '{index}' (after re-fetch)"
+            )
+        );
+    }
+
+    /// The error for a git checkout that was not handed in names it by URL. A
+    /// login in that URL is left out.
+    #[test]
+    fn a_missing_git_checkout_is_named_without_its_login() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+        std::fs::write(tmp.path().join("src/lib.rs"), "").unwrap();
+        std::fs::write(
+            tmp.path().join("Cargo.toml"),
+            "[package]\nname = \"root\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [dependencies]\ndep = { git = \"https://bob:s3cret@git.example/dep\" }\n",
+        )
+        .unwrap();
+        let cargo_lock = "[[package]]\nname = \"dep\"\nversion = \"1.0.0\"\n\
+                          source = \"git+https://bob:s3cret@git.example/dep#0123abcd\"\n\
+                          [[package]]\nname = \"root\"\nversion = \"0.1.0\"\ndependencies = [\"dep\"]\n";
+        let err = resolve_from_lockfile(
+            tmp.path(),
+            cargo_lock,
+            tmp.path(),
+            "sparse+https://index.crates.io/",
+            &Default::default(),
+            &linux_target(),
+            &[],
+            false,
+            &HashMap::new(),
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("gitSources.\"https://***@git.example/dep#0123abcd\""),
+            "{err}"
+        );
     }
 
     /// A `path = "..."` dependency that is NOT in [workspace].members must
