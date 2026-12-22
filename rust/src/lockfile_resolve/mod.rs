@@ -16,7 +16,7 @@ use crate::cfg_eval::{matches_target, TargetDescription};
 use crate::feature_resolve::{self, DepFeatureInfo, PackageFeatureInfo};
 use crate::lockfile::{parse_lockfile, parse_toml};
 use crate::registry;
-use crate::resolve::{CrateInfo, DepInfo, SourceInfo, WorkspaceResult};
+use crate::resolve::{insert_crate, CrateInfo, DepInfo, SourceInfo, WorkspaceResult};
 
 mod manifest;
 use manifest::{parse_workspace, GitCheckout, ManifestDep, WorkspaceMember};
@@ -127,7 +127,8 @@ pub fn resolve_from_lockfile(
             let (dependencies, build_dependencies, dev_dependencies) =
                 resolve_member_deps(member, &pkg.dependencies, &lock_packages, &short_id, target);
 
-            crates.insert(
+            insert_crate(
+                &mut crates,
                 sid,
                 CrateInfo {
                     crate_name: member.name.clone(),
@@ -152,7 +153,7 @@ pub fn resolve_from_lockfile(
                     links: member.links.clone(),
                     authors: member.authors.clone(),
                 },
-            );
+            )?;
         } else {
             // External crate — use registry index
             let mut source_info = resolve_pkg_source(pkg);
@@ -327,7 +328,8 @@ pub fn resolve_from_lockfile(
             // leave edition/proc_macro/lib_path for build-time auto-detect.
             let path_member = manifest_member.as_ref();
 
-            crates.insert(
+            insert_crate(
+                &mut crates,
                 sid,
                 CrateInfo {
                     crate_name: pkg.name.clone(),
@@ -355,7 +357,7 @@ pub fn resolve_from_lockfile(
                     links: path_member.and_then(|m| m.links.clone()),
                     authors: Vec::new(),
                 },
-            );
+            )?;
         }
     }
 

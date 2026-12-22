@@ -5,7 +5,7 @@
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{de::DeserializeOwned, Deserialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
 
@@ -83,10 +83,24 @@ pub(crate) fn source_tree(dir: &Path) -> PathBuf {
 
 /// Parse a Cargo.lock string and extract checksums by (name, version),
 /// converting hex sha256 to SRI format.
+///
+/// Package ids and checksums go by name and version, without the source. A
+/// lockfile with one name and version from two sources is therefore an
+/// error: one of the two would be built in the other's place.
 pub fn parse_lockfile(cargo_lock: &str) -> Result<LockfileHashes, String> {
     let lock: CargoLock = parse_toml(cargo_lock, "Cargo.lock")?;
     let mut hashes = LockfileHashes::new();
+    let mut seen = HashSet::new();
     for pkg in &lock.package {
+        if !seen.insert((&pkg.name, &pkg.version)) {
+            return Err(format!(
+                "Cargo.lock has {0} {1} more than once. Packages are told apart here by name and \
+                 version, not by source, so one {0} would be built in the other's place. Take \
+                 both from one source, which a [patch] section can do, or give one of them \
+                 another version. A [replace] section always locks both: use [patch] instead.",
+                pkg.name, pkg.version
+            ));
+        }
         if let Some(checksum) = &pkg.checksum {
             if !checksum.is_empty() && checksum != "<none>" {
                 let sri = hex_to_sri(checksum).ok_or_else(|| {
@@ -207,6 +221,28 @@ checksum = "49f1f14873335454500d59611f1cf4a4b0f786f9ac11f4312a78e4cf2566695b"
         );
         assert!(hashes.contains_key(&("abnf".to_string(), "0.13.0".to_string())));
         assert!(!hashes.contains_key(&("internal-crate-001".to_string(), "0.1.0".to_string())));
+    }
+
+    #[test]
+    fn parse_lockfile_refuses_one_name_and_version_from_two_sources() {
+        let package = |version: &str, source: &str| {
+            format!("[[package]]\nname = \"leaf\"\nversion = \"{version}\"\n{source}\n")
+        };
+        let crates_io = "source = \"registry+https://github.com/rust-lang/crates.io-index\"";
+        let private = "source = \"registry+https://registry.example/index\"";
+        let fork = "source = \"git+https://git.example/fork/leaf#0123abcd\"";
+
+        for (one, other) in [("", crates_io), (private, crates_io), (crates_io, fork)] {
+            let err =
+                parse_lockfile(&(package("1.0.0", one) + &package("1.0.0", other))).unwrap_err();
+            assert!(
+                err.starts_with("Cargo.lock has leaf 1.0.0 more than once"),
+                "{err}"
+            );
+            assert!(!err.contains(".example"), "{err}");
+        }
+        // Two versions are two ids.
+        parse_lockfile(&(package("1.0.0", crates_io) + &package("1.1.0", fork))).unwrap();
     }
 
     #[test]
