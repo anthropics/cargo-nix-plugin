@@ -390,19 +390,13 @@ impl<'a> RegistryUrl<'a> {
     }
 
     /// Another module's or library's error as text, with this URL's login
-    /// hidden in it. Some quote the URL they were given; some name a path in
-    /// the index cache, whose directory tame-index calls after whatever
-    /// precedes the URL's first `:`, which is the user of a `user:password@`.
+    /// hidden in it. Some quote the URL they were given.
     fn hide_login_in(self, error: impl std::fmt::Display) -> String {
         let text = error.to_string();
         let Some(login) = login_span(self.0).filter(|login| !login.is_empty()) else {
             return text;
         };
-        let text = text.replace(&self.0[login.start..=login.end], "***@");
-        match tame_index::utils::url_to_local_dir(self.0, true) {
-            Ok(dir) => text.replace(&dir.dir_name, "***"),
-            Err(_) => text,
-        }
+        text.replace(&self.0[login.start..=login.end], "***@")
     }
 }
 
@@ -422,9 +416,26 @@ impl std::fmt::Display for RegistryUrl<'_> {
 /// a host (e.g. an Artifactory instance serving both a crates.io mirror
 /// and an internal registry under different paths), which is worse than
 /// missing a pre-1.85 cache we don't care about.
+///
+/// Also returns the URL that was hashed, which is the one to fetch from.
+fn index_dir(cargo_home: &Path, url: RegistryUrl) -> Result<(std::path::PathBuf, String), String> {
+    let dir =
+        tame_index::utils::url_to_local_dir(url.raw(), true).map_err(|e| url.hide_login_in(e))?;
+    // Only the hash is taken from tame-index. Its `<host>` is whatever precedes
+    // the first `:`, which is the user of a `user:password@`.
+    let hash = dir.dir_name.rsplit('-').next().unwrap_or_default();
+    let uri = dir
+        .canonical
+        .parse::<http::Uri>()
+        .map_err(|e| e.to_string())?;
+    let host = uri.host().ok_or("it has no host")?;
+    let path = cargo_home.join(format!("registry/index/{host}-{hash}"));
+    Ok((path, normalize_index_url(&dir.canonical)))
+}
+
+/// [`index_dir`], if it exists.
 fn find_index_dir(cargo_home: &Path, url: RegistryUrl) -> Option<std::path::PathBuf> {
-    let dir = tame_index::utils::url_to_local_dir(url.raw(), true).ok()?;
-    let path = cargo_home.join("registry").join("index").join(dir.dir_name);
+    let (path, _) = index_dir(cargo_home, url).ok()?;
     path.is_dir().then_some(path)
 }
 
@@ -681,26 +692,13 @@ fn index_for_url(
         return Ok(idx.clone());
     }
 
-    // Cargo-compatible path layout so the cache is reusable by cargo itself.
-    // Pin a cargo version so tame-index doesn't exec `cargo -V` (not available
-    // in the nix sandbox). 1.85+ uses the stable dir hash scheme.
-    let mk_location = || tame_index::index::IndexLocation {
-        url: tame_index::index::IndexUrl::from(url.raw()),
-        root: tame_index::index::IndexPath::UserSpecified(tame_index::PathBuf::from(
-            cargo_home.to_string_lossy().as_ref(),
-        )),
-        cargo_version: Some(tame_index::Version::new(1, 85, 0)),
-    };
-
+    let (cache_dir, fetch_url) = index_dir(cargo_home, url)
+        .map_err(|e| format!("failed to compute index path for '{url}': {e}"))?;
     // tame-index doesn't create the index cache dir itself. It is made with
     // create_dir_confined, so never through a symbolic link below the cargo
     // home; a directory that would need one is left unmade, and
     // write_cache_atomic then skips each entry (reported once per process).
-    let (cache_dir, _url) = mk_location().into_parts().map_err(|e| {
-        let e = url.hide_login_in(e);
-        format!("failed to compute index path for '{url}': {e}")
-    })?;
-    match create_dir_confined(cargo_home, cache_dir.as_std_path()) {
+    match create_dir_confined(cargo_home, &cache_dir) {
         // ErrorKind::Other is the helper's own refusal (the standard library
         // never gives an error of that kind); any other mkdir error still fails
         Err(e) if e.kind() != std::io::ErrorKind::Other => {
@@ -709,7 +707,14 @@ fn index_for_url(
         _ => {}
     }
 
-    let idx = Arc::new(SparseIndex::new(mk_location()).map_err(|e| {
+    let location = tame_index::index::IndexLocation {
+        url: tame_index::index::IndexUrl::from(fetch_url.as_str()),
+        root: tame_index::index::IndexPath::Exact(tame_index::PathBuf::from(
+            cache_dir.to_string_lossy().as_ref(),
+        )),
+        cargo_version: None,
+    };
+    let idx = Arc::new(SparseIndex::new(location).map_err(|e| {
         let e = url.hide_login_in(e);
         format!("failed to create sparse index for '{url}': {e}")
     })?);
@@ -2101,34 +2106,27 @@ index = "https://git.example/index"
         }
     }
 
-    /// tame-index names the cache directory `s3cret-<hash>` for this URL, and
-    /// an error on writing the cache names the path.
     #[test]
-    fn cache_write_errors_hide_a_token_in_the_user_part() {
+    fn cache_dir_is_named_after_the_host_the_request_goes_to() {
         let tmp = tempfile::tempdir().unwrap();
-        let url = RegistryUrl("sparse+https://s3cret:x-oauth-basic@mirror.example/");
-        let idx = index_for_url(tmp.path(), url).unwrap();
-        let cache = idx
-            .cache()
-            .cache_path(KrateName::crates_io("leaf").unwrap());
-        assert!(cache.as_str().contains("/s3cret-"), "{cache}");
-
-        // a file where `.cache` should be a directory
-        let dot_cache = cache.ancestors().nth(3).unwrap();
-        std::fs::write(dot_cache, "").unwrap();
-        let err = write_cache_atomic(
-            tmp.path(),
-            &idx,
-            KrateName::crates_io("leaf").unwrap(),
-            b"",
-            "Unknown",
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("/s3cret-"), "{err}");
-
-        let shown = url.hide_login_in(err);
-        assert!(shown.contains("/registry/index/***/.cache"), "{shown}");
-        assert!(!shown.contains("s3cret"), "{shown}");
+        let dir_name = |url| {
+            index_for_url(tmp.path(), RegistryUrl(url)).unwrap();
+            let dir = find_index_dir(tmp.path(), RegistryUrl(url)).unwrap();
+            dir.file_name().unwrap().to_str().unwrap().to_owned()
+        };
+        for url in [
+            "sparse+https://mirror.example:8081/index/",
+            "sparse+https://s3cret:x-oauth-basic@mirror.example/",
+            "sparse+https://index.crates.io:x@mirror.example/",
+        ] {
+            let name = dir_name(url);
+            assert!(name.starts_with("mirror.example-"), "{name}");
+        }
+        // cargo's own name for it
+        assert_eq!(
+            dir_name(CRATES_IO_SPARSE_URL),
+            "index.crates.io-1949cf8c6b5b557f"
+        );
     }
 
     #[test]
