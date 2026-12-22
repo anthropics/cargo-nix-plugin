@@ -7,6 +7,8 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use toml::de::{DeTable, DeValue};
+
 use super::config::BuildConfig;
 use super::util::{echo_colored, run_cmd};
 
@@ -716,6 +718,42 @@ fn fold_parent_dirs(path: &str) -> String {
     folded.to_string_lossy().into_owned()
 }
 
+/// Read Cargo.toml, refusing TOML that cargo reads differently from a `toml::Value`.
+fn read_manifest() -> Result<toml::Value, String> {
+    let content = fs::read_to_string("Cargo.toml").map_err(|e| e.to_string())?;
+    let raw = DeTable::parse(&content).map_err(|e| e.message().to_string())?;
+    if has_date_key(&DeValue::Table(raw.into_inner())) {
+        return Err(format!("the key `{DATE_KEY}` is reserved"));
+    }
+    let doc: toml::Value = toml::from_str(&content).map_err(|e| e.message().to_string())?;
+    // Cargo can read a table's settings from an array, so that must not count as unset.
+    for key in ["package", "project", "lib"] {
+        if doc.get(key).is_some_and(|v| !v.is_table()) {
+            return Err(format!("`{key}` must be a table"));
+        }
+    }
+    for key in ["package", "project"] {
+        let build = doc.get(key).and_then(|p| p.get("build"));
+        if build.is_some_and(|v| !v.is_bool() && !v.is_str()) {
+            return Err(format!("`{key}.build` must be a string or boolean"));
+        }
+    }
+    Ok(doc)
+}
+
+/// `toml::Value` can read a table with this key as a date, where cargo still reads the table.
+const DATE_KEY: &str = "$__toml_private_datetime";
+
+fn has_date_key(value: &DeValue) -> bool {
+    match value {
+        DeValue::Table(table) => table
+            .iter()
+            .any(|(k, v)| k.get_ref() == DATE_KEY || has_date_key(v.get_ref())),
+        DeValue::Array(array) => array.iter().any(|v| has_date_key(v.get_ref())),
+        _ => false,
+    }
+}
+
 fn write_flags(path: &str, flags: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut content = flags.join("\n");
     if !content.is_empty() {
@@ -827,13 +865,9 @@ pub fn detect_cargo_toml_info(config: &mut BuildConfig) {
         return;
     }
 
-    let Ok(content) = fs::read_to_string("Cargo.toml") else {
-        return;
-    };
-    // Cargo accepts some TOML that does not fit a `toml::Value`. Going on without
-    // the manifest would build files that it leaves out.
-    let doc = toml::from_str::<toml::Value>(&content).unwrap_or_else(|e| {
-        eprintln!("error: failed to parse Cargo.toml: {}", e.message());
+    // Going on without the manifest would build files that it leaves out.
+    let doc = read_manifest().unwrap_or_else(|e| {
+        eprintln!("error: failed to parse Cargo.toml: {e}");
         std::process::exit(1);
     });
 
@@ -931,6 +965,8 @@ pub fn detect_cargo_toml_info(config: &mut BuildConfig) {
     if config.build.is_empty() {
         match pkg.and_then(|p| p.get("build")) {
             Some(v) if v.as_bool() == Some(false) => config.build = "false".into(),
+            // A file of that name, not "no build script".
+            Some(v) if v.as_str() == Some("false") => config.build = "./false".into(),
             // build.rs is found without being named, and an override may delete it.
             Some(toml::Value::String(p)) if p != "build.rs" => {
                 config.build = p.clone();

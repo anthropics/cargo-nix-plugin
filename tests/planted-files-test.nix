@@ -51,6 +51,22 @@ let
       toml = "unused = 18446744073709551615";
       error = "failed to parse Cargo.toml";
     };
+    date-key = {
+      toml = "'$__toml_private_datetime' = '2020-01-01'";
+      error = "is reserved";
+    };
+    lib-array = {
+      toml = "[[lib]]";
+      error = "must be a table";
+    };
+    build-array = {
+      toml = "build = []";
+      error = "must be a string or boolean";
+    };
+    build-named-false = {
+      toml = "build = 'false'";
+      error = "false does not exist";
+    };
     edition = {
       toml = ''edition = "@options"'';
       error = "file of compiler options";
