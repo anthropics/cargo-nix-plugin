@@ -325,7 +325,11 @@ pub fn resolve_from_lockfile(
                     manifest_member = Some(member.clone());
                     (deps, build_deps, member.features.clone())
                 } else {
-                    (Vec::new(), Vec::new(), BTreeMap::new())
+                    return Err(format!(
+                        "Cargo.lock gives {} {} a `source` that is neither a registry nor a git \
+                         URL ending in #<commit>. Correct that entry.",
+                        pkg.name, pkg.version,
+                    ));
                 };
 
             // For git and path deps we parsed the manifest ourselves — don't
@@ -1562,6 +1566,22 @@ dependencies = ["leaf"]
             ),
             "{err}"
         );
+    }
+
+    #[test]
+    fn a_source_that_cannot_be_fetched_is_refused() {
+        let app = "name = 'app'\nversion = '0.1.0'\n";
+        for source in ["git+https://git.example/foo", "path+file:///foo"] {
+            let err = resolve_files(
+                &[("Cargo.toml", &format!("[package]\n{app}"))],
+                &format!(
+                    "[[package]]\n{app}\
+                     [[package]]\nname = 'foo'\nversion = '1.0.0'\nsource = '{source}'\n"
+                ),
+            )
+            .unwrap_err();
+            assert!(err.starts_with("Cargo.lock gives foo 1.0.0 a"), "{err}");
+        }
     }
 
     /// A second directory of a name is kept, and the walk stops there.
