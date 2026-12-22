@@ -64,7 +64,7 @@ pub fn resolve_from_lockfile(
     let lockfile_hashes = parse_lockfile(cargo_lock)?;
 
     // 2. Parse workspace manifests
-    let workspace = parse_workspace(workspace_root)?;
+    let workspace = parse_workspace(workspace_root, allow_external_path_deps)?;
 
     // 3. Build package ID shortener: "name" if unique, else "name version".
     let short_id = ShortId::new(&lock_packages);
@@ -73,8 +73,8 @@ pub fn resolve_from_lockfile(
     let workspace_member_names: HashSet<String> =
         workspace.members.iter().map(|m| m.name.clone()).collect();
     // Canonical workspace root for the out-of-tree path-dep check.
-    let canonical_ws_root =
-        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let canonical_ws_root = crate::lockfile::canonical_dir(workspace_root)
+        .unwrap_or_else(|_| workspace_root.to_path_buf());
 
     // Lockfile source string → sparse index URL (None for local/git): crates.io
     // through `crates_io_index` for mirrors (#20), others through `replaced`.
@@ -1282,6 +1282,210 @@ dependencies = ["leaf"]
                 "failed to look up leaf 9.9.9 in index '{index}': \
                  version 9.9.9 of leaf not found in index '{index}' (after re-fetch)"
             )
+        );
+    }
+
+    fn write_crate(dir: &Path, manifest: &str) {
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/lib.rs"), "").unwrap();
+        std::fs::write(dir.join("Cargo.toml"), manifest).unwrap();
+    }
+
+    /// A manifest or lockfile that is a symbolic link to a file outside its tree
+    /// is refused before it is read, wherever it stands: workspace root, member,
+    /// path dependency, git checkout. A link that stays inside is followed.
+    #[test]
+    fn links_out_of_the_tree_are_not_read() {
+        use std::os::unix::fs::symlink;
+
+        let package = |name: &str, deps: &str| {
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+                 [dependencies]\n{deps}\n"
+            )
+        };
+        let lock = "[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n";
+        // `plant` lays out a workspace in `ws`, with `outside` beside it
+        let resolve = |cargo_lock: &str, plant: &dyn Fn(&Path, &Path)| {
+            let tmp = tempfile::tempdir().unwrap();
+            let (ws, outside) = (tmp.path().join("ws"), tmp.path().join("outside"));
+            write_crate(&outside, &package("s3cret", ""));
+            std::fs::create_dir_all(&ws).unwrap();
+            plant(&ws, &outside);
+            resolve_from_lockfile(
+                &ws,
+                cargo_lock,
+                &ws,
+                "sparse+https://index.crates.io/",
+                &Default::default(),
+                &linux_target(),
+                &[],
+                false,
+                &HashMap::from([(
+                    "https://git.example/dep#0123abcd".to_string(),
+                    ws.join("checkout"),
+                )]),
+                true,
+            )
+            .map(|r| r.crates.keys().cloned().collect::<Vec<_>>())
+            .map_err(|e| e.replace(&*tmp.path().to_string_lossy(), ""))
+        };
+        let refused = |file: &str, tree: &str| {
+            Err(format!(
+                "Failed to read {file}: its real path is outside {tree}, and only files inside \
+                 that are read"
+            ))
+        };
+
+        assert_eq!(
+            resolve(lock, &|ws, outside| {
+                symlink(outside.join("Cargo.toml"), ws.join("Cargo.toml")).unwrap()
+            }),
+            refused("/ws/Cargo.toml", "/ws")
+        );
+        assert_eq!(
+            resolve(lock, &|ws, outside| {
+                write_crate(
+                    ws,
+                    &format!("[workspace]\nmembers = [\"m\"]\n{}", package("app", "")),
+                );
+                std::fs::create_dir_all(ws.join("m")).unwrap();
+                symlink(outside.join("Cargo.toml"), ws.join("m/Cargo.toml")).unwrap();
+            }),
+            refused("/ws/m/Cargo.toml", "/ws")
+        );
+        // the member's directory is the link
+        assert_eq!(
+            resolve(lock, &|ws, outside| {
+                write_crate(
+                    ws,
+                    &format!("[workspace]\nmembers = [\"m\"]\n{}", package("app", "")),
+                );
+                symlink(outside, ws.join("m")).unwrap();
+            }),
+            refused("/ws/m/Cargo.toml", "/ws")
+        );
+        assert_eq!(
+            resolve(lock, &|ws, outside| {
+                write_crate(ws, &package("app", "dep = { path = \"dep\" }"));
+                std::fs::create_dir_all(ws.join("dep")).unwrap();
+                symlink(outside.join("Cargo.toml"), ws.join("dep/Cargo.toml")).unwrap();
+            }),
+            refused("/ws/dep/Cargo.toml", "/ws")
+        );
+        // a path dependency outside the workspace is a tree of its own
+        assert_eq!(
+            resolve(lock, &|ws, outside| {
+                write_crate(ws, &package("app", "dep = { path = \"../dep\" }"));
+                let dep = ws.parent().unwrap().join("dep");
+                std::fs::create_dir_all(&dep).unwrap();
+                symlink(outside.join("Cargo.toml"), dep.join("Cargo.toml")).unwrap();
+            }),
+            refused("/dep/Cargo.toml", "/dep")
+        );
+        assert_eq!(
+            resolve(
+                &format!("{lock}dependencies = [\"dep\"]\n[[package]]\nname = \"dep\"\nversion = \"0.1.0\"\n"),
+                &|ws, _| {
+                    write_crate(ws, &package("app", "dep = { path = \"../dep\" }"));
+                    write_crate(&ws.parent().unwrap().join("dep"), &package("dep", ""));
+                }
+            ),
+            Ok(vec!["app".to_string(), "dep".to_string()])
+        );
+        // ... as is one behind a link, as `resolve` sets allow_external_path_deps
+        let dep_lock = format!(
+            "{lock}dependencies = [\"dep\"]\n[[package]]\nname = \"dep\"\nversion = \"0.1.0\"\n"
+        );
+        assert_eq!(
+            resolve(&dep_lock, &|ws, outside| {
+                write_crate(ws, &package("app", "dep = { path = \"dep\" }"));
+                write_crate(outside, &package("dep", ""));
+                symlink(outside, ws.join("dep")).unwrap();
+            }),
+            Ok(vec!["app".to_string(), "dep".to_string()])
+        );
+        // its own workspace's manifest is refused, not skipped
+        assert_eq!(
+            resolve(&dep_lock, &|ws, outside| {
+                write_crate(ws, &package("app", "dep = { path = \"../libs/dep\" }"));
+                let libs = ws.parent().unwrap().join("libs");
+                write_crate(
+                    &libs.join("dep"),
+                    "[package]\nname = \"dep\"\nversion.workspace = true\nedition.workspace = true\n",
+                );
+                symlink(outside.join("Cargo.toml"), libs.join("Cargo.toml")).unwrap();
+            }),
+            refused("/libs/Cargo.toml", "/libs")
+        );
+        // ... unless nothing is inherited from it
+        assert_eq!(
+            resolve(&dep_lock, &|ws, outside| {
+                write_crate(ws, &package("app", "dep = { path = \"../libs/dep\" }"));
+                let libs = ws.parent().unwrap().join("libs");
+                write_crate(&libs.join("dep"), &package("dep", ""));
+                symlink(outside.join("Cargo.toml"), libs.join("Cargo.toml")).unwrap();
+            }),
+            Ok(vec!["app".to_string(), "dep".to_string()])
+        );
+        let git_lock = format!(
+            "{lock}dependencies = [\"dep\"]\n[[package]]\nname = \"dep\"\nversion = \"0.1.0\"\n\
+             source = \"git+https://git.example/dep#0123abcd\"\n"
+        );
+        let on_git = package("app", "dep = { git = \"https://git.example/dep\" }");
+        assert_eq!(
+            resolve(&git_lock, &|ws, outside| {
+                write_crate(ws, &on_git);
+                std::fs::create_dir_all(ws.join("checkout")).unwrap();
+                symlink(outside.join("Cargo.toml"), ws.join("checkout/Cargo.toml")).unwrap();
+            }),
+            Err("git checkout /ws/checkout: ".to_string()
+                + &refused("/ws/checkout/Cargo.toml", "/ws/checkout").unwrap_err())
+        );
+        assert_eq!(
+            resolve(&git_lock, &|ws, outside| {
+                write_crate(ws, &on_git);
+                write_crate(&ws.join("checkout"), "[workspace]\nmembers = [\"dep\"]\n");
+                std::fs::create_dir_all(ws.join("checkout/dep")).unwrap();
+                symlink(
+                    outside.join("Cargo.toml"),
+                    ws.join("checkout/dep/Cargo.toml"),
+                )
+                .unwrap();
+            }),
+            refused("/ws/checkout/dep/Cargo.toml", "/ws/checkout")
+        );
+
+        // a root that is not spelt plainly
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let (ws, outside) = (tmp.path().join("ws"), tmp.path().join("outside"));
+            write_crate(&outside, &package("s3cret", ""));
+            write_crate(
+                &ws,
+                &format!("[workspace]\nmembers = [\"m\"]\n{}", package("app", "")),
+            );
+            symlink(&outside, ws.join("m")).unwrap();
+            let err = parse_workspace(&tmp.path().join("outside/../ws"), false).unwrap_err();
+            assert!(err.contains("its real path is outside"), "{err}");
+        }
+
+        // inside the tree, and a workspace that is itself reached through a link
+        assert_eq!(
+            resolve(lock, &|ws, _| {
+                write_crate(&ws.join("real"), &package("app", ""));
+                symlink("real/Cargo.toml", ws.join("Cargo.toml")).unwrap();
+                std::fs::create_dir_all(ws.join("src")).unwrap();
+            }),
+            Ok(vec!["app".to_string()])
+        );
+        assert_eq!(
+            resolve(lock, &|ws, outside| {
+                std::fs::remove_dir(ws).unwrap();
+                write_crate(outside, &package("app", ""));
+                symlink(outside, ws).unwrap();
+            }),
+            Ok(vec!["app".to_string()])
         );
     }
 

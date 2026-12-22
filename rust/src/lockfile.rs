@@ -7,6 +7,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{de::DeserializeOwned, Deserialize};
 use std::collections::HashMap;
 use std::fmt::Display;
+use std::path::{Path, PathBuf};
 
 /// Parsed lockfile checksums: (name, version) -> SRI hash
 pub type LockfileHashes = HashMap<(String, String), String>;
@@ -39,6 +40,45 @@ pub(crate) fn parse_toml<T: DeserializeOwned>(s: &str, what: impl Display) -> Re
             e.message()
         )
     })
+}
+
+/// Read `path`, a manifest or lockfile of the source tree at `root`, unless
+/// its real path lies outside that tree.
+///
+/// The tree's author decides what is in it, links included, and these reads
+/// are not held to the paths that the evaluation itself may read. The refusal
+/// has `ErrorKind::Other`, which the standard library gives to no error of
+/// its own.
+pub(crate) fn read_in_tree(root: &Path, path: &Path) -> std::io::Result<String> {
+    let real = path.canonicalize()?;
+    if !real.starts_with(canonical_dir(root)?) {
+        return Err(std::io::Error::other(format!(
+            "its real path is outside {}, and only files inside that are read",
+            root.display()
+        )));
+    }
+    std::fs::read_to_string(real)
+}
+
+/// `dir` canonicalized, where an empty path is the working directory.
+pub(crate) fn canonical_dir(dir: &Path) -> std::io::Result<PathBuf> {
+    Path::new(".").join(dir).canonicalize()
+}
+
+/// The source tree that a workspace or path dependency at `dir` is part of:
+/// the whole store object if it is in the nix store, else `dir` itself.
+pub(crate) fn source_tree(dir: &Path) -> PathBuf {
+    let store_object = canonical_dir(dir).ok().and_then(|real| {
+        // The prefix is not fixed, as a chroot store has its own.
+        real.ancestors()
+            .find(|p| {
+                p.parent().is_some_and(|store| store.ends_with("nix/store"))
+                    && p.file_name()
+                        .is_some_and(|name| name.as_encoded_bytes().get(32) == Some(&b'-'))
+            })
+            .map(Path::to_path_buf)
+    });
+    store_object.unwrap_or_else(|| dir.to_path_buf())
 }
 
 /// Parse a Cargo.lock string and extract checksums by (name, version),
