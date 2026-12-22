@@ -113,15 +113,18 @@ pub fn resolve_from_lockfile(
 
     for pkg in &lock_packages {
         let sid = short_id.get(&pkg.name, &pkg.version);
+        let local = match pkg.source {
+            Some(_) => None,
+            None => {
+                let mut locked =
+                    (lock_packages.iter()).filter(|p| p.source.is_none() && p.name == pkg.name);
+                let only_one_locked = (locked.next(), locked.next()).1.is_none();
+                workspace.find_local(&pkg.name, &pkg.version, only_one_locked)?
+            }
+        };
 
-        if is_workspace_member(pkg) {
+        if let Some((member, true)) = local {
             // Use the workspace member info from parsed Cargo.toml
-            let member = workspace
-                .members
-                .iter()
-                .find(|m| m.name == pkg.name)
-                .ok_or_else(|| format!("Workspace member {} not found in manifests", pkg.name))?;
-
             workspace_members.insert(member.name.clone(), sid.clone());
 
             let (dependencies, build_dependencies, dev_dependencies) =
@@ -277,13 +280,17 @@ pub fn resolve_from_lockfile(
                     // Local path dependency that is NOT a [workspace] member.
                     // `parse_workspace` discovered it by following `path = "..."`
                     // edges; the lockfile records no path for it.
-                    let member = workspace.path_deps.get(&pkg.name).ok_or_else(|| {
+                    let (member, _) = local.ok_or_else(|| {
                         format!(
                             "package {} {} has no `source` in Cargo.lock and is not a \
-                             workspace member. It is likely a `path = \"...\"` dependency \
-                             but no referring manifest under {} declares it. If it lives \
-                             outside the workspace src, it cannot be built (the Nix \
-                             derivation only sees `src`).",
+                             workspace member. It is likely a `path = \"...\"` dependency, \
+                             but the search along such dependencies from {} found no \
+                             directory with that name and version. It follows no [patch], and \
+                             stops at a second directory of one name. If Cargo.lock is out \
+                             of date, `cargo update --workspace` updates it. If the package \
+                             lives outside the workspace src, it cannot be built (the Nix \
+                             derivation only sees `src`). Else pass `metadata` (README, \
+                             \"Explicit metadata\"), which records where it is.",
                             pkg.name,
                             pkg.version,
                             workspace_root.display(),
@@ -1284,6 +1291,151 @@ dependencies = ["leaf"]
                 "failed to look up leaf 9.9.9 in index '{index}': \
                  version 9.9.9 of leaf not found in index '{index}' (after re-fetch)"
             )
+        );
+    }
+
+    /// Write `files` (path, contents) below a fresh directory and resolve the
+    /// workspace there against `cargo_lock`. For packages that need no registry.
+    fn resolve_files(files: &[(&str, &str)], cargo_lock: &str) -> Result<WorkspaceResult, String> {
+        let tmp = tempfile::tempdir().unwrap();
+        for (path, contents) in files {
+            let path = tmp.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, contents).unwrap();
+        }
+        resolve_from_lockfile(
+            tmp.path(),
+            cargo_lock,
+            tmp.path(),
+            "sparse+https://index.crates.io/",
+            &Default::default(),
+            &linux_target(),
+            &[],
+            false,
+            &HashMap::new(),
+            false,
+        )
+    }
+
+    fn local_dir(result: &WorkspaceResult, id: &str) -> String {
+        match &result.crates[id].source {
+            Some(SourceInfo::Local { path }) => path.clone(),
+            other => panic!("{id}: {other:?}"),
+        }
+    }
+
+    /// Several local directories can bear one package name. Each lockfile entry
+    /// gets the directory with its version, or an error.
+    #[test]
+    fn local_packages_of_one_name_are_told_apart_by_version() {
+        let twin = |version: &str| format!("[package]\nname = \"twin\"\nversion = {version}\n");
+        let app = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\n\
+                   twin = { path = \"../twin\", version = \"2\" }\n\
+                   old = { package = \"twin\", path = \"../vendor/twin\", version = \"1\" }\n";
+        let locked = |versions: &[&str]| {
+            let entry = |v: &&str| format!("[[package]]\nname = \"twin\"\nversion = \"{v}\"\n");
+            let refs: Vec<_> = versions.iter().map(|v| format!("\"twin {v}\"")).collect();
+            format!(
+                "version = 4\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n\
+                 dependencies = [{}]\n{}",
+                refs.join(", "),
+                versions.iter().map(entry).collect::<String>()
+            )
+        };
+        let resolve = |members: &str, member: &str, vendored: &str, versions: &[&str]| {
+            resolve_files(
+                &[
+                    (
+                        "Cargo.toml",
+                        &format!("[workspace]\nmembers = [{members}]\n"),
+                    ),
+                    ("app/Cargo.toml", app),
+                    ("twin/Cargo.toml", &twin(member)),
+                    ("vendor/twin/Cargo.toml", &twin(vendored)),
+                ],
+                &locked(versions),
+            )
+        };
+        let both = "\"app\", \"twin\"";
+
+        // a member and a vendored older copy
+        let result = resolve(both, "\"2.0.0\"", "\"1.0.0\"", &["1.0.0", "2.0.0"]).unwrap();
+        assert!(local_dir(&result, "twin 2.0.0").ends_with("/twin"));
+        assert!(!local_dir(&result, "twin 2.0.0").ends_with("/vendor/twin"));
+        assert!(local_dir(&result, "twin 1.0.0").ends_with("/vendor/twin"));
+        assert_eq!(result.workspace_members["twin"], "twin 2.0.0");
+        // the same, neither of them listed; a version is compared as a version
+        let result = resolve("\"app\"", "\" 2.0.0 \"", "\"1.0.0\"", &["1.0.0", "2.0.0"]).unwrap();
+        assert!(local_dir(&result, "twin 1.0.0").ends_with("/vendor/twin"));
+
+        // two directories alike, and one whose version is inherited, so that it
+        // can be any
+        for member in ["\"1.0.0\"", "{ workspace = true }"] {
+            let err = resolve("\"app\"", member, "\"1.0.0\"", &["1.0.0"]).unwrap_err();
+            assert!(
+                err.contains("/vendor/twin could both be the local package twin 1.0.0"),
+                "{err}"
+            );
+        }
+        // one directory that is listed twice is one directory
+        let result = resolve(
+            "\"app\", \"twin\", \"./twin\", \"t*\"",
+            "\"2.0.0\"",
+            "\"1.0.0\"",
+            &["1.0.0", "2.0.0"],
+        )
+        .unwrap();
+        assert!(local_dir(&result, "twin 1.0.0").ends_with("/vendor/twin"));
+        // a listed member is always locked, so the only entry is the member's,
+        // also where the lockfile lags behind its version
+        let result = resolve(both, "\"2.0.1\"", "\"2.0.0\"", &["2.0.0"]).unwrap();
+        assert!(!local_dir(&result, "twin").ends_with("/vendor/twin"));
+        // of an unlisted directory that cannot be said
+        let err = resolve_files(
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\n\
+                     twin = { path = \"vendor/twin\" }\n",
+                ),
+                ("vendor/twin/Cargo.toml", &twin("\"2.0.1\"")),
+            ],
+            &locked(&["2.0.0"]),
+        )
+        .unwrap_err();
+        assert!(
+            err.starts_with("package twin 2.0.0 has no `source`"),
+            "{err}"
+        );
+        // no directory has the locked version
+        let err = resolve(both, "\"2.0.0\"", "\"1.0.0\"", &["2.0.0", "3.0.0"]).unwrap_err();
+        assert!(
+            err.starts_with("package twin 3.0.0 has no `source`"),
+            "{err}"
+        );
+    }
+
+    /// Links can give one directory any number of names. It is visited once.
+    #[test]
+    fn a_directory_that_links_to_itself_is_walked_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_crate(
+            tmp.path(),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\n\
+             ring = { path = \"ring\" }\n",
+        );
+        write_crate(
+            &tmp.path().join("ring"),
+            "[package]\nname = \"ring\"\nversion = \"1.0.0\"\n[dependencies]\n\
+             one = { package = \"ring\", path = \"one\" }\n\
+             two = { package = \"ring\", path = \"two\" }\n",
+        );
+        for link in ["one", "two"] {
+            std::os::unix::fs::symlink(".", tmp.path().join("ring").join(link)).unwrap();
+        }
+        assert_eq!(
+            parse_workspace(tmp.path(), false).unwrap().path_deps.len(),
+            1
         );
     }
 
