@@ -86,6 +86,10 @@
             pluginSrc = ./.;
           };
 
+          ambiguous-test = pkgs.callPackage ./tests/ambiguous-test.nix {
+            inherit plugin nix;
+          };
+
           sample-build-test = pkgs.callPackage ./tests/sample-build-test.nix {
             inherit plugin nix;
             pluginSrc = ./.;
