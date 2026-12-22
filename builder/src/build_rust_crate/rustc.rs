@@ -76,6 +76,8 @@ pub fn dep_extern_args(deps: &[super::config::DepExtern]) -> Vec<String> {
         } else {
             &m.lib_name
         };
+        // rustc would take what follows an `=` for the start of the path.
+        assert!(!name.contains('='), "dependency name {name:?} has an '='");
         let prefix = if dep.stdlib { "noprelude:" } else { "" };
         out.push("--extern".into());
         out.push(format!("{prefix}{name}={}/lib/{art}", dep.lib_out));
@@ -241,7 +243,7 @@ impl RustcFlags {
         cmd.env("CARGO_PRIMARY_PACKAGE", "1");
         cmd.arg("--crate-name")
             .arg(crate_name)
-            .arg(source)
+            .arg(super::util::source_arg(source))
             .arg("--out-dir")
             .arg(out_dir)
             .arg("-L")

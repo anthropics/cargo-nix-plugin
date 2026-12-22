@@ -33,6 +33,8 @@ let
       echo 'build = false' >> Cargo.toml
       echo 'fn main() { panic!() }' > build.rs
     '';
+    at-path = ''touch @options; printf '[lib]\npath = "@options"' >> Cargo.toml'';
+    dash-path = ''touch ./--option; printf '[lib]\npath = "--option"' >> Cargo.toml'';
   };
 
   # Lines to add to the manifest, and the error that they must cause.
@@ -48,6 +50,18 @@ let
     unparsed = {
       toml = "unused = 18446744073709551615";
       error = "failed to parse Cargo.toml";
+    };
+    edition = {
+      toml = ''edition = "@options"'';
+      error = "file of compiler options";
+    };
+    name = {
+      toml = "[lib]\nname = '@options'";
+      error = "file of compiler options";
+    };
+    crate-type = {
+      toml = "[lib]\ncrate-type = ['@options']";
+      error = "file of compiler options";
     };
   };
 
@@ -97,6 +111,23 @@ pkgs.runCommand "cargo-nix-plugin-planted-files-test" {
       "."
       "member"
     ];
+  };
+  rename = pkgs.testers.testBuildFailure' {
+    drv = buildRustCrate {
+      crateName = "refused-rename";
+      version = "1.0.0";
+      workspace_member = ".";
+      src = pkgs.writeTextDir "src/lib.rs" "";
+      dependencies = [
+        (build {
+          name = "target";
+          dir = ".";
+        })
+      ];
+      crateRenames.planted-target = "name=dir";
+    };
+    expectedBuilderExitCode = 101;
+    expectedBuilderLogEntries = [ "has an '='" ];
   };
   refusals = lib.mapAttrsToList refuse refused;
 } "touch $out"
