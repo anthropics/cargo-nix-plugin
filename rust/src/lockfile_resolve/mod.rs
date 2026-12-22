@@ -175,7 +175,11 @@ pub fn resolve_from_lockfile(
                         .and_then(|krate| registry::find_version(krate, &pkg.version))
                         .cloned()
                         .map_or_else(
-                            || registry::lookup_version(cargo_home, url, &pkg.name, &pkg.version),
+                            || {
+                                let (name, version) = (&pkg.name, &pkg.version);
+                                let locked = pkg.checksum.as_deref();
+                                registry::lookup_version(cargo_home, url, name, version, locked)
+                            },
                             Ok,
                         )
                         .map_err(|e| {

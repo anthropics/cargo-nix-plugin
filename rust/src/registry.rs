@@ -214,10 +214,9 @@ impl RegistryReplacements {
         }
     }
 
-    /// Refuses an index entry read in place of the Cargo.lock `source`'s own
-    /// whose checksum, `served`, is not `locked`, the lockfile's for that package,
-    /// or when the lockfile gives none. `cargo --locked` refuses both from any
-    /// index; here an entry of the registry's own index is not checked.
+    /// Refuses an index entry whose checksum, `served`, is not `locked`, the
+    /// lockfile's for that package. An entry read in place of the Cargo.lock
+    /// `source`'s own is also refused when the lockfile gives none.
     pub fn check_checksum(
         &self,
         source: Option<&str>,
@@ -226,8 +225,12 @@ impl RegistryReplacements {
     ) -> Result<(), String> {
         let note = self.note_for(source);
         match locked.filter(|c| !c.is_empty() && *c != "<none>") {
-            _ if note.is_empty() => Ok(()),
             Some(locked) if served.eq_ignore_ascii_case(locked) => Ok(()),
+            None if note.is_empty() => Ok(()),
+            Some(locked) if note.is_empty() => Err(format!(
+                "that index, or its cache in the cargo home, has the checksum {served}, but \
+                 Cargo.lock has {locked}"
+            )),
             Some(locked) => Err(format!(
                 "that index{note} has the checksum {served}, but Cargo.lock has {locked}: point \
                  the replace-with at an index that serves that registry's crates, or remove it"
@@ -451,15 +454,27 @@ pub fn lookup_crate(cargo_home: &Path, url: &str, name: &str) -> Result<IndexKra
 /// the cached summaries. Mirroring that here keeps a `cargo update` that
 /// landed a newer version from hard-failing eval just because the user's
 /// `~/.cargo` index cache hadn't caught up.
+///
+/// The same goes for a cached entry whose checksum is not `locked`, the one
+/// in Cargo.lock. If it can't be fetched again, it is returned as it is.
 pub fn lookup_version(
     cargo_home: &Path,
     url: &str,
     name: &str,
     version: &str,
+    locked: Option<&str>,
 ) -> Result<IndexVersion, String> {
     let url = RegistryUrl(url);
-    let krate = lookup_crate_inner(cargo_home, url, name, |k| {
-        find_version(k, version).is_some()
+    let fits = |k: &IndexKrate| {
+        find_version(k, version).is_some_and(|v| {
+            locked.is_none_or(|locked| v.checksum.to_string().eq_ignore_ascii_case(locked))
+        })
+    };
+    let krate = lookup_crate_inner(cargo_home, url, name, fits).or_else(|e| {
+        let name = KrateName::crates_io(name).map_err(|_| e.clone())?;
+        cached_in_existing_dir(cargo_home, url, name)
+            .filter(|k| find_version(k, version).is_some())
+            .ok_or(e)
     })?;
     find_version(&krate, version).cloned().ok_or_else(|| {
         format!("version {version} of {name} not found in index '{url}' (after re-fetch)")
@@ -1832,7 +1847,7 @@ index = "https://git.example/index"
     }
 
     #[test]
-    fn test_replaced_read_is_checked_against_the_lockfiles_checksum() {
+    fn test_index_entry_is_checked_against_the_lockfiles_checksum() {
         let tmp = tempfile::tempdir().unwrap();
         let (workspace, home) = (tmp.path().join("workspace"), tmp.path().join("home"));
         std::fs::create_dir_all(workspace.join("src")).unwrap();
@@ -1887,7 +1902,9 @@ index = "https://git.example/index"
         assert!(differs.contains("but Cargo.lock has 1111"), "{differs}");
         let absent = resolve(None, &replaced).unwrap_err();
         assert!(absent.contains("but Cargo.lock has none"), "{absent}");
-        assert_eq!(resolve(Some(&ones), &none), Ok(()));
+        assert_eq!(resolve(Some(&zeros), &none), Ok(()));
+        let differs = resolve(Some(&ones), &none).unwrap_err();
+        assert!(differs.contains("but Cargo.lock has 1111"), "{differs}");
         assert_eq!(resolve(None, &none), Ok(()));
     }
 
@@ -2024,7 +2041,7 @@ index = "https://git.example/index"
 
         let mut messages = vec![
             lookup_crate(tmp.path(), raw, "serde").unwrap_err(),
-            lookup_version(tmp.path(), raw, "serde", "1.0.228").unwrap_err(),
+            lookup_version(tmp.path(), raw, "serde", "1.0.228", None).unwrap_err(),
             prefetch_index(tmp.path(), std::slice::from_ref(&job)).unwrap_err(),
             format!("{job:?}"),
             // libraries' errors that quote the URL they were given
@@ -2216,7 +2233,8 @@ index = "https://git.example/index"
         // … but not the version we actually need.
         assert!(!is_cached(&tmp, url, "serde", "1.0.228"));
 
-        let v = lookup_version(&tmp, url, "serde", "1.0.228").expect("re-fetch past stale cache");
+        let v =
+            lookup_version(&tmp, url, "serde", "1.0.228", None).expect("re-fetch past stale cache");
         assert_eq!(v.version.as_str(), "1.0.228");
 
         let _ = fs::remove_dir_all(&tmp);
