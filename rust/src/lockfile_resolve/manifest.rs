@@ -314,11 +314,8 @@ pub(super) fn parse_workspace(
         .filter_map(|v| v.as_str())
     {
         for member_dir in expand_glob(workspace_root, glob_str) {
-            if is_excluded(&member_dir) {
-                continue;
-            }
             let member_manifest = member_dir.join("Cargo.toml");
-            if !member_manifest.exists() {
+            if is_excluded(&member_manifest) || !member_manifest.exists() {
                 continue;
             }
             let member_toml = read_toml(
@@ -330,13 +327,7 @@ pub(super) fn parse_workspace(
             };
             let member =
                 parse_member_manifest(&member_toml, pkg, &member_dir, &workspace_deps, &ws_pkg)?;
-            // Don't duplicate the root package.
-            if root_package
-                .as_ref()
-                .is_none_or(|rp| rp.name != member.name)
-            {
-                members.push(member);
-            }
+            members.push(member);
         }
     }
 
@@ -349,7 +340,13 @@ pub(super) fn parse_workspace(
     let real = |dir: &Path| std::fs::canonicalize(dir).unwrap_or_else(|_| normalize_path(dir));
     let mut seen: HashSet<PathBuf> = HashSet::new();
     members.retain(|m| seen.insert(real(Path::new(&m.manifest_dir))));
-    let mut names: HashSet<String> = members.iter().map(|m| m.name.clone()).collect();
+    let mut names: HashSet<String> = HashSet::new();
+    if let Some(second) = members.iter().find(|m| !names.insert(m.name.clone())) {
+        return Err(format!(
+            "two workspace members are named {}, the second in {}. Rename one.",
+            second.name, second.manifest_dir
+        ));
+    }
     // Queue of (referrer_dir, dep_path) edges to visit.
     let mut queue: Vec<(PathBuf, String)> = Vec::new();
     let enqueue = |q: &mut Vec<_>, m: &WorkspaceMember| {
@@ -1042,10 +1039,20 @@ fn expand_glob(base: &Path, pattern: &str) -> Vec<PathBuf> {
         }
     }
 
-    let segs: Vec<&str> = pattern
-        .split(['/', '\\'])
-        .filter(|s| !s.is_empty())
-        .collect();
+    // Like cargo, fold `dir/..` away by its text, even if `dir` is a link.
+    let mut segs: Vec<&str> = Vec::new();
+    for seg in pattern.split(['/', '\\']).filter(|s| !s.is_empty()) {
+        if seg == ".." {
+            while segs.last() == Some(&".") {
+                segs.pop();
+            }
+            if segs.last().is_some_and(|last| *last != "..") {
+                segs.pop();
+                continue;
+            }
+        }
+        segs.push(seg);
+    }
     let mut out = Vec::new();
     walk(base, &segs, &mut out);
     out.sort();

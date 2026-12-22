@@ -1776,6 +1776,42 @@ dependencies = ["leaf"]
         }
     }
 
+    #[test]
+    fn members_are_the_directories_that_cargo_takes() {
+        let twin = |version: &str| format!("[package]\nname = 'twin'\nversion = '{version}'\n");
+        let resolve = |root: &str, locked: &str| {
+            resolve_files(
+                &[
+                    ("Cargo.toml", root),
+                    ("real/Cargo.toml", &twin("1.0.0")),
+                    ("decoy/Cargo.toml", &twin("1.0.1")),
+                ],
+                &format!("[[package]]\nname = 'twin'\nversion = '{locked}'\n"),
+            )
+        };
+
+        for root in [
+            "[workspace]\nmembers = ['*']".to_string(),
+            twin("1.0.0") + "[workspace]\nmembers = ['decoy']",
+        ] {
+            let err = resolve(&root, "1.0.1").unwrap_err();
+            assert!(
+                err.starts_with("two workspace members are named twin"),
+                "{err}"
+            );
+        }
+        // the root package, listed again
+        resolve(&(twin("1.0.0") + "[workspace]\nmembers = ['.']"), "1.0.0").unwrap();
+
+        for root in [
+            "[workspace]\nmembers = ['real', 'real/../decoy']\nexclude = ['decoy']",
+            "[workspace]\nmembers = ['*']\nexclude = ['decoy/Cargo.toml']",
+        ] {
+            let result = resolve(root, "1.0.1").unwrap();
+            assert!(local_dir(&result, "twin").ends_with("/real"));
+        }
+    }
+
     /// A second directory of a name is kept, and the walk stops there.
     #[test]
     fn the_walk_does_not_go_on_from_a_second_directory_of_a_name() {
