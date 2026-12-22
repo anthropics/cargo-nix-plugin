@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # A registry crate is built from the top of its download, whatever manifests
-# lie below it. A `src` override stands in for the download.
+# lie below it. A `src` override stands in for the download. A crate from outside
+# the workspace is not built from the workspace's root.
 {
   pkgs,
   plugin,
@@ -25,7 +26,7 @@ let
   dep = pkgs.writeText "dep.nix" ''
     { source, download }:
     let
-      id = source + "#dep@1.0.0";
+      id = toString source + "#dep@1.0.0";
     in
     (import ${pluginSrc}/lib {
       pkgs = import ${pkgs.path} { system = "${pkgs.stdenv.hostPlatform.system}"; };
@@ -77,6 +78,17 @@ pkgs.runCommand "cargo-nix-plugin-registry-source-test"
         }
       done
     done
+
+    refused() {
+      if nix-instantiate ${dep} --option plugin-files "${plugin}/lib/nix/plugins" \
+        --arg source "$1" --argstr download ${download "1.0.0"} 2> err || ! grep -q "$2" err; then
+        cat err
+        echo "FAIL: source $1 was not refused"
+        exit 1
+      fi
+    }
+    refused null "dep at /dep is outside"
+    refused '"other+https://example.com/"' "dep is from an unsupported kind"
 
     echo "PASS: registry crates are built from the top of their download" > $out
   ''
