@@ -378,7 +378,7 @@ impl BinBuilder<'_> {
 }
 
 pub(super) fn resolve_lib_path(config: &BuildConfig) -> Option<String> {
-    if !config.lib_path.is_empty() && Path::new(&config.lib_path).exists() {
+    if !config.lib_path.is_empty() {
         Some(config.lib_path.clone())
     } else if config.autolib && Path::new("src/lib.rs").exists() {
         Some("src/lib.rs".into())

@@ -1,8 +1,8 @@
 # Copyright 2026 Anthropic, PBC
 # SPDX-License-Identifier: Apache-2.0
 
-# A `target` directory or a link named rustc or rustdoc in a crate's source has
-# no effect on its build.
+# These files in a crate's source, which cargo would not use, have no effect on
+# its build.
 { pkgs, lib }:
 
 let
@@ -15,10 +15,58 @@ let
 
   planted = {
     target = "install -D /dev/null target/lib/libplanted.rlib";
+    build-path = ''
+      echo 'build = "missing/../named.rs"' >> Cargo.toml
+      echo 'fn main() {}' > named.rs
+      echo planted > build.rs
+    '';
+    lib-path = ''
+      printf '[lib]\npath = "missing/../named.rs"' >> Cargo.toml
+      touch named.rs
+      echo '#[cfg(not(doc))] compile_error!("planted");' > src/lib.rs
+    '';
     # The tool would take the crate for its sysroot and find no std there.
     rustc = "mkdir -p lib/rustlib; ln -s lib rustc";
     rustdoc = "mkdir -p lib/rustlib; ln -s lib rustdoc";
+    project = ''
+      sed -i s/package/project/ Cargo.toml
+      echo 'build = false' >> Cargo.toml
+      echo 'fn main() { panic!() }' > build.rs
+    '';
   };
+
+  # Lines to add to the manifest, and the error that they must cause.
+  refused = {
+    build-in-target = {
+      toml = "build = 'target/named.rs'";
+      error = "target/named.rs`: No such file";
+    };
+    lib-in-target = {
+      toml = "[lib]\npath = 'target/named.rs'";
+      error = "target/named.rs`: No such file";
+    };
+    unparsed = {
+      toml = "unused = 18446744073709551615";
+      error = "failed to parse Cargo.toml";
+    };
+  };
+
+  refuse =
+    name:
+    { toml, error }:
+    pkgs.testers.testBuildFailure' {
+      drv = buildRustCrate {
+        crateName = "refused-${name}";
+        version = "1.0.0";
+        workspace_member = ".";
+        src = pkgs.runCommand "refused-${name}-src" { inherit toml; } ''
+          install -D /dev/null $out/src/lib.rs
+          cd $out
+          printf '[package]\nname = "refused-${name}"\n%s\n' "$toml" > Cargo.toml
+        '';
+      };
+      expectedBuilderLogEntries = [ error ];
+    };
 
   build =
     { name, dir }:
@@ -50,4 +98,5 @@ pkgs.runCommand "cargo-nix-plugin-planted-files-test" {
       "member"
     ];
   };
+  refusals = lib.mapAttrsToList refuse refused;
 } "touch $out"
