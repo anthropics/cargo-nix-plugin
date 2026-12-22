@@ -121,6 +121,10 @@
             pluginSrc = ./.;
           };
 
+          workspace-files-test = pkgs.callPackage ./tests/workspace-files-test.nix {
+            inherit plugin nix;
+          };
+
         }
         # `nix build --store local?root=…` needs the bind-mount-based
         # chroot store, which only exists on Linux.
