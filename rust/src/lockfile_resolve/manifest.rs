@@ -103,6 +103,18 @@ impl WorkspaceMember {
     pub(super) fn may_be_at(&self, version: &str) -> bool {
         self.version_is_inherited || same_version(&self.version, version)
     }
+
+    /// The directory that `path`, a dependency's in this manifest, names.
+    pub(super) fn dir_at(&self, path: &str) -> PathBuf {
+        normalize_path(&Path::new(&self.manifest_dir).join(path))
+    }
+
+    /// Whether `path`, a dependency's in this manifest, names `other`'s directory.
+    pub(super) fn path_leads_to(&self, path: &str, other: &WorkspaceMember) -> bool {
+        // By text, as cargo does: through a link, the same manifest's own
+        // relative paths lead to other directories.
+        self.dir_at(path) == normalize_path(Path::new(&other.manifest_dir))
+    }
 }
 
 /// Whether a manifest's version is the locked one, as cargo reads it.

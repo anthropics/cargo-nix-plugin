@@ -19,7 +19,7 @@ use crate::registry;
 use crate::resolve::{insert_crate, CrateInfo, DepInfo, DepLists, SourceInfo, WorkspaceResult};
 
 mod manifest;
-use manifest::{parse_workspace, GitCheckout, ManifestDep, WorkspaceMember};
+use manifest::{parse_workspace, GitCheckout, ManifestDep, WorkspaceManifest, WorkspaceMember};
 
 /// A parsed Cargo.lock package entry.
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -113,15 +113,7 @@ pub fn resolve_from_lockfile(
 
     for pkg in &lock_packages {
         let sid = short_id.get(&pkg.name, &pkg.version);
-        let local = match pkg.source {
-            Some(_) => None,
-            None => {
-                let mut locked =
-                    (lock_packages.iter()).filter(|p| p.source.is_none() && p.name == pkg.name);
-                let only_one_locked = (locked.next(), locked.next()).1.is_none();
-                workspace.find_local(&pkg.name, &pkg.version, only_one_locked)?
-            }
-        };
+        let local = local_package(&workspace, pkg, &lock_packages)?;
 
         if let Some((member, true)) = local {
             // Use the workspace member info from parsed Cargo.toml
@@ -129,6 +121,7 @@ pub fn resolve_from_lockfile(
 
             let (dependencies, build_dependencies, dev_dependencies) = resolve_member_deps(
                 member,
+                Some(&workspace),
                 &pkg.dependencies,
                 &lock_packages,
                 &short_id,
@@ -251,6 +244,7 @@ pub fn resolve_from_lockfile(
                     let member = checkout.find(&pkg.name, &pkg.version, &shown_key)?;
                     let (deps, build_deps, _) = resolve_member_deps(
                         member,
+                        None,
                         &pkg.dependencies,
                         &lock_packages,
                         &short_id,
@@ -313,6 +307,7 @@ pub fn resolve_from_lockfile(
                     }
                     let (deps, build_deps, _) = resolve_member_deps(
                         member,
+                        None,
                         &pkg.dependencies,
                         &lock_packages,
                         &short_id,
@@ -530,10 +525,27 @@ fn parse_lock_packages(cargo_lock: &str) -> Result<Vec<LockPackage>, String> {
     Ok(lock.package)
 }
 
+/// The local package that `pkg` is, if any, and whether it is a listed member.
+fn local_package<'a>(
+    workspace: &'a WorkspaceManifest,
+    pkg: &LockPackage,
+    lock_packages: &[LockPackage],
+) -> Result<Option<(&'a WorkspaceMember, bool)>, String> {
+    if pkg.source.is_some() {
+        return Ok(None);
+    }
+    let mut locked = (lock_packages.iter()).filter(|p| p.source.is_none() && p.name == pkg.name);
+    let only_one_locked = (locked.next(), locked.next()).1.is_none();
+    workspace.find_local(&pkg.name, &pkg.version, only_one_locked)
+}
+
 /// Resolve dependencies for a workspace member (or git-sourced crate whose
-/// manifest we parsed ourselves) using the lockfile.
+/// manifest we parsed ourselves) using the lockfile. `workspace` is given for a
+/// listed member, whose `path` dependencies are then checked. Another package's
+/// may be unused, or inherited from a workspace that is not worked out here.
 fn resolve_member_deps(
     member: &WorkspaceMember,
+    workspace: Option<&WorkspaceManifest>,
     lock_dep_refs: &[String],
     lock_packages: &[LockPackage],
     short_id: &ShortId,
@@ -577,6 +589,25 @@ fn resolve_member_deps(
                         )))
                     }
                 };
+                if let (Some(workspace), Some(path)) = (workspace, &dep.path) {
+                    let is_there = match local_package(workspace, resolved, lock_packages) {
+                        // A path that leaves the workspace and comes back to a member by
+                        // the name of its directory leads nowhere in the store's copy.
+                        Ok(Some((_, true))) if !member.dir_at(path).exists() => true,
+                        Ok(Some((found, _))) => member.path_leads_to(path, found),
+                        // A local package that was not found is its own entry's error.
+                        Ok(None) => resolved.source.is_none(),
+                        Err(e) => return Some(Err(e)),
+                    };
+                    if !is_there {
+                        return Some(Err(format!(
+                            "{} {}, dependency \"{}\": Cargo.lock's {} {} is not the package at \
+                             the path {path}. Correct the manifest, or let cargo rewrite \
+                             Cargo.lock.",
+                            member.name, member.version, dep.name, resolved.name, resolved.version
+                        )));
+                    }
+                }
                 let sid = short_id.get(&resolved.name, &resolved.version);
 
                 // Raw dep key; consumers normalize for --extern themselves.
@@ -1481,16 +1512,24 @@ dependencies = ["leaf"]
     /// Write `files` (path, contents) below a fresh directory and resolve the
     /// workspace there against `cargo_lock`. For packages that need no registry.
     fn resolve_files(files: &[(&str, &str)], cargo_lock: &str) -> Result<WorkspaceResult, String> {
+        resolve_dir(write_files(files).path(), cargo_lock)
+    }
+
+    fn write_files(files: &[(&str, &str)]) -> tempfile::TempDir {
         let tmp = tempfile::tempdir().unwrap();
         for (path, contents) in files {
             let path = tmp.path().join(path);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, contents).unwrap();
         }
+        tmp
+    }
+
+    fn resolve_dir(dir: &Path, cargo_lock: &str) -> Result<WorkspaceResult, String> {
         resolve_from_lockfile(
-            tmp.path(),
+            dir,
             cargo_lock,
-            tmp.path(),
+            dir,
             "sparse+https://index.crates.io/",
             &Default::default(),
             &linux_target(),
@@ -1506,6 +1545,51 @@ dependencies = ["leaf"]
             Some(SourceInfo::Local { path }) => path.clone(),
             other => panic!("{id}: {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_path_dependency_is_not_taken_through_a_link_to_it() {
+        let package = |name: &str, rest: &str| {
+            format!("[package]\nname = '{name}'\nversion = '1.0.0'\n{rest}")
+        };
+        let tmp = write_files(&[
+            (
+                "Cargo.toml",
+                &package("app", "[dependencies]\nmid.path = 'mid'\nz.path = 'z'"),
+            ),
+            ("mid/Cargo.toml", &package("mid", "")),
+            (
+                "z/Cargo.toml",
+                &package("z", "[dev-dependencies]\nmid.path = 'link'"),
+            ),
+        ]);
+        std::os::unix::fs::symlink("../mid", tmp.path().join("z/link")).unwrap();
+        let lock = "[[package]]\nname = 'app'\nversion = '1.0.0'\ndependencies = ['mid', 'z']\n\
+                    [[package]]\nname = 'mid'\nversion = '1.0.0'\n\
+                    [[package]]\nname = 'z'\nversion = '1.0.0'\n";
+
+        let err = resolve_dir(tmp.path(), lock).unwrap_err();
+        assert!(err.contains("is not the package at the path mid"), "{err}");
+    }
+
+    #[test]
+    fn a_path_to_a_member_can_leave_the_workspace_and_come_back() {
+        let files = [
+            (
+                "Cargo.toml",
+                "[package]\nname = 'app'\nversion = '1.0.0'\n[workspace]\nmembers = ['util']\n\
+                 [dependencies]\nutil.path = '../name-outside-the-store/util'\n",
+            ),
+            (
+                "util/Cargo.toml",
+                "[package]\nname = 'util'\nversion = '1.0.0'\n",
+            ),
+        ];
+        let lock = "[[package]]\nname = 'app'\nversion = '1.0.0'\ndependencies = ['util']\n\
+                    [[package]]\nname = 'util'\nversion = '1.0.0'\n";
+
+        let result = resolve_files(&files, lock).unwrap();
+        assert_eq!(result.crates["app"].dependencies[0].package_id, "util");
     }
 
     /// Several local directories can bear one package name. Each lockfile entry
@@ -1643,6 +1727,52 @@ dependencies = ["leaf"]
             )
             .unwrap_err();
             assert!(err.starts_with("Cargo.lock gives foo 1.0.0 a"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_path_dependency_is_the_directory_that_it_names() {
+        let files = [
+            (
+                "Cargo.toml",
+                "[package]\nname = 'app'\nversion = '0.1.0'\n[dependencies]\n\
+                 helper = { path = 'helper' }\ntwin = { path = 'real' }\n",
+            ),
+            (
+                "helper/Cargo.toml",
+                "[package]\nname = 'helper'\nversion = '0.1.0'\n[dependencies]\n\
+                 twin = { path = '../real' }\n\
+                 unused = { package = 'twin', path = 'decoy', optional = true }\n",
+            ),
+            (
+                "real/Cargo.toml",
+                "[package]\nname = 'twin'\nversion = '1.0.0'\n",
+            ),
+            (
+                "helper/decoy/Cargo.toml",
+                "[package]\nname = 'twin'\nversion = '1.0.1'\n",
+            ),
+        ];
+        let resolve = |twin: &str| {
+            resolve_files(
+                &files,
+                &format!(
+                    "[[package]]\nname = 'app'\nversion = '0.1.0'\n\
+                     dependencies = ['helper', 'twin']\n\
+                     [[package]]\nname = 'helper'\nversion = '0.1.0'\ndependencies = ['twin']\n\
+                     [[package]]\nname = 'twin'\n{twin}\n"
+                ),
+            )
+        };
+
+        let result = resolve("version = '1.0.0'").unwrap();
+        assert!(local_dir(&result, "twin").ends_with("/real"));
+        for elsewhere in [
+            "version = '1.0.1'",
+            "version = '1.0.0'\nsource = 'git+https://git.example/twin#abc123'",
+        ] {
+            let err = resolve(elsewhere).unwrap_err();
+            assert!(err.contains("is not the package at the path"), "{err}");
         }
     }
 
