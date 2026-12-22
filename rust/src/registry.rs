@@ -360,11 +360,20 @@ fn login_span(url: &str) -> Option<std::ops::Range<usize>> {
 
 /// `url` as messages and logs show it: a login written into it is replaced by
 /// `***`. A URL whose only `@` is in its path or query loses the text before
-/// that `@` too, which is the safe way to be wrong.
+/// that `@` too, which is the safe way to be wrong. The query is hidden as
+/// well, since it can hold a token, except in a git source.
 pub fn redacted(url: &str) -> String {
-    match login_span(url) {
+    let shown = match login_span(url) {
+        // After "?key=", the @ may be in the query, so the rest is hidden too.
+        Some(login) if url[login.clone()].contains('?') && url[login.clone()].contains('=') => {
+            format!("{}***", &url[..login.start])
+        }
         Some(login) => format!("{}***{}", &url[..login.start], &url[login.end..]),
         None => url.to_owned(),
+    };
+    match shown.split_once('?') {
+        Some((before, _)) if !url.starts_with("git+") => format!("{before}?***"),
+        _ => shown,
     }
 }
 
@@ -651,6 +660,15 @@ fn index_for_url(
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex, OnceLock};
 
+    // The crate's path is appended to the URL. After a `?` or `#` it is no
+    // longer part of the path, and the URL alone would choose what is requested.
+    if url.raw().contains(['?', '#']) {
+        return Err(format!(
+            "the index URL '{url}' has a query or fragment, which is not supported \
+             (credentials go in .netrc)"
+        ));
+    }
+
     type IndexCache = Mutex<HashMap<(String, String), Arc<SparseIndex>>>;
     static CACHE: OnceLock<IndexCache> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
@@ -805,9 +823,13 @@ fn do_fetch_one(
 
     // A parse failure here is the asn1-rs case from #349206 — a
     // CDN/proxy returned a truncated or otherwise malformed body. Almost
-    // always transient, so retry.
-    let krate = IndexKrate::from_slice(&body).map_err(|e| FetchError::Retryable {
-        msg: format!("failed to parse response for '{name}' from '{url}': {e}"),
+    // always transient, so retry. The parser's error is left out: it can quote
+    // the body, which may have been fetched with the user's credentials.
+    let krate = IndexKrate::from_slice(&body).map_err(|_| FetchError::Retryable {
+        msg: format!(
+            "failed to parse response for '{name}' from '{url}': its {} bytes are not an index entry",
+            body.len()
+        ),
         delay: None,
     })?;
 
@@ -2020,10 +2042,11 @@ index = "https://git.example/index"
             ("bob:s3://cret@mirror.example/", "***@mirror.example/"),
             (
                 "bob:s3cret@mirror.example/?next=https://x/",
-                "***@mirror.example/?next=https://x/",
+                "***@mirror.example/?***",
             ),
+            ("--index=https://x/?key=s3cret", "--index=https://x/?***"),
             // an `@` that is no login's: more is hidden than need be
-            ("https://mirror.example/?mail=a@b", "https://***@b"),
+            ("https://mirror.example/?mail=a@b", "https://***"),
         ] {
             assert_eq!(redacted(url), shown);
         }
@@ -2244,6 +2267,41 @@ index = "https://git.example/index"
         assert_eq!(v.version.as_str(), "1.0.228");
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn index_url_with_a_query_or_fragment_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        for url in [
+            "sparse+http://0.0.0.0:1/api/token#/",
+            "sparse+http://0.0.0.0:1/api?key=s3cret/",
+            "sparse+http://0.0.0.0:1/api?user=a@b&key=s3cret/",
+        ] {
+            let err = lookup_crate(tmp.path(), url, "serde").unwrap_err();
+            assert!(err.contains("has a query or fragment"), "{err}");
+            assert!(!err.contains("s3cret"), "{err}");
+        }
+    }
+
+    #[test]
+    fn response_that_does_not_parse_is_not_quoted() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("sparse+http://{}/", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let _ = stream.read(&mut [0u8; 4096]);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\n\"s3cret\"",
+                );
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let err = lookup_crate(tmp.path(), &url, "serde").unwrap_err();
+        assert!(err.contains("failed to parse response"), "{err}");
+        assert!(!err.contains("s3cret"), "{err}");
     }
 
     #[test]
