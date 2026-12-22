@@ -278,7 +278,7 @@ pub fn resolve_registry_replacements(
     replacements
 }
 
-const CRATES_IO_GIT: &str = "registry+https://github.com/rust-lang/crates.io-index";
+pub(crate) const CRATES_IO_GIT: &str = "registry+https://github.com/rust-lang/crates.io-index";
 
 /// Map a Cargo.lock `source` string to the sparse index URL it should be
 /// fetched from, redirecting crates.io through `crates_io_index` and any

@@ -761,7 +761,7 @@ fn find_lock_dep_by_name_and_req<'a>(
 /// Determine the source info for a lockfile package.
 fn resolve_pkg_source(pkg: &LockPackage) -> Option<SourceInfo> {
     let src = pkg.source.as_deref()?;
-    if src.contains("github.com/rust-lang/crates.io-index") {
+    if src == registry::CRATES_IO_GIT {
         Some(SourceInfo::CratesIo)
     } else if let Some(rest) = src.strip_prefix("git+") {
         let (url, rev) = rest.rsplit_once('#')?;
@@ -852,6 +852,23 @@ dependencies = [
                 sub_path: None,
             })
         );
+    }
+
+    #[test]
+    fn a_url_that_contains_crates_ios_address_is_not_crates_io() {
+        for source in [
+            "sparse+https://proxy.example/github.com/rust-lang/crates.io-index/",
+            "git+https://git.example/github.com/rust-lang/crates.io-index#abc123",
+        ] {
+            let pkg = LockPackage {
+                name: "foo".into(),
+                version: "0.1.0".into(),
+                source: Some(source.into()),
+                checksum: None,
+                dependencies: vec![],
+            };
+            assert_ne!(resolve_pkg_source(&pkg).unwrap(), SourceInfo::CratesIo);
+        }
     }
 
     /// Two renamed deps on the same package at different majors must each
