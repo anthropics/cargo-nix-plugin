@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use crate::lockfile::parse_toml;
+use crate::lockfile::{canonical_dir, parse_toml, read_in_tree, source_tree};
 use crate::resolve::{BinTarget, TestTarget};
 
 /// Parsed workspace Cargo.toml — just what we need for workspace member info.
@@ -72,11 +72,37 @@ pub(super) struct ManifestDep {
     pub(super) path: Option<String>,
 }
 
-/// Read and parse a TOML file with a path-contextual error.
-fn read_toml(path: &Path) -> Result<toml::Value, String> {
-    let s = std::fs::read_to_string(path)
-        .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+/// Read and parse a TOML file of the source tree at `root`, with a
+/// path-contextual error.
+fn read_toml(root: &Path, path: &Path) -> Result<toml::Value, String> {
+    let s =
+        read_in_tree(root, path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
     parse_toml(&s, path.display())
+}
+
+/// The tree that a local package's directory belongs to: the workspace, or, for
+/// a member or `path` dependency that is named outside of it, the directory.
+fn tree_of<'a>(workspace_root: &'a Path, dir: &'a Path) -> &'a Path {
+    // Joining also makes an empty (relative) root absolute.
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let absolute = |p: &Path| normalize_path(&cwd.join(p));
+    if absolute(dir).starts_with(absolute(workspace_root)) {
+        workspace_root
+    } else {
+        dir
+    }
+}
+
+/// Like [`read_toml`] for a manifest that need not be there: `None` if it
+/// cannot be read, but still an error if it lies outside the tree.
+fn read_toml_if_any(root: &Path, path: &Path) -> Result<Option<toml::Value>, String> {
+    match read_in_tree(root, path) {
+        Ok(s) => parse_toml(&s, path.display()).map(Some),
+        Err(e) if e.kind() == std::io::ErrorKind::Other => {
+            Err(format!("Failed to read {}: {e}", path.display()))
+        }
+        Err(_) => Ok(None),
+    }
 }
 
 /// Parse `[workspace.dependencies]` and `[workspace.package]`.
@@ -116,16 +142,40 @@ fn parse_workspace_tables(
     (workspace_deps, ws_pkg)
 }
 
+/// Does anything in this manifest say `workspace = true`?
+fn inherits(toml: &toml::Value) -> bool {
+    toml.as_table().is_some_and(|table| {
+        table.get("workspace").and_then(|w| w.as_bool()) == Some(true)
+            || table.values().any(inherits)
+    })
+}
+
 /// Nearest ancestor Cargo.toml with a `[workspace]` table, returning its
 /// `([workspace.dependencies], [workspace.package])`. A path-dep in another
 /// workspace resolves its `{ workspace = true }` entries against that
 /// workspace, not ours; matches cargo's `find_root`. Empty on no match, so
 /// the caller falls through to "bare dep".
-fn find_workspace_for(dir: &Path) -> (HashMap<String, ManifestDep>, WorkspacePackage) {
-    let mut probe = Some(dir);
+///
+/// A manifest that is missing or doesn't parse is passed over, but one that we
+/// refuse to read is an error, as inherited fields would be lost without it.
+fn find_workspace_for(
+    dir: &Path,
+) -> Result<(HashMap<String, ManifestDep>, WorkspacePackage), String> {
+    let read = |root: &Path| {
+        let path = root.join("Cargo.toml");
+        match read_in_tree(&source_tree(root), &path) {
+            Ok(s) => Ok(toml::from_str::<toml::Value>(&s).ok()),
+            Err(e) if e.kind() == std::io::ErrorKind::Other => {
+                Err(format!("Failed to read {}: {e}", path.display()))
+            }
+            Err(_) => Ok(None),
+        }
+    };
+    // Path::parent of a relative path does not go above the working directory.
+    let dir = normalize_path(&std::env::current_dir().unwrap_or_default().join(dir));
+    let mut probe = Some(dir.as_path());
     while let Some(d) = probe {
-        let manifest = d.join("Cargo.toml");
-        if let Ok(toml) = read_toml(&manifest) {
+        if let Some(toml) = read(d)? {
             // A `package.workspace = "..."` pointer wins over the upward
             // walk (cargo's find_root short-circuits on it).
             if let Some(ws_ptr) = toml
@@ -134,22 +184,31 @@ fn find_workspace_for(dir: &Path) -> (HashMap<String, ManifestDep>, WorkspacePac
                 .and_then(|v| v.as_str())
             {
                 let ws_root = normalize_path(&d.join(ws_ptr));
-                if let Ok(ws_toml) = read_toml(&ws_root.join("Cargo.toml")) {
-                    return parse_workspace_tables(ws_toml.get("workspace"), &ws_root);
+                if let Some(ws_toml) = read(&ws_root)? {
+                    return Ok(parse_workspace_tables(ws_toml.get("workspace"), &ws_root));
                 }
             }
             if let Some(ws) = toml.get("workspace") {
-                return parse_workspace_tables(Some(ws), d);
+                return Ok(parse_workspace_tables(Some(ws), d));
             }
         }
         probe = d.parent();
     }
-    (HashMap::new(), WorkspacePackage::default())
+    Ok((HashMap::new(), WorkspacePackage::default()))
 }
 
 /// Parse the workspace root Cargo.toml and all member Cargo.toml files.
-pub(super) fn parse_workspace(workspace_root: &Path) -> Result<WorkspaceManifest, String> {
-    let root_toml = read_toml(&workspace_root.join("Cargo.toml"))?;
+///
+/// With `allow_external_path_deps`, a path dependency may be reached through a
+/// link out of the workspace.
+pub(super) fn parse_workspace(
+    workspace_root: &Path,
+    allow_external_path_deps: bool,
+) -> Result<WorkspaceManifest, String> {
+    let root_toml = read_toml(
+        &source_tree(workspace_root),
+        &workspace_root.join("Cargo.toml"),
+    )?;
 
     let mut members = Vec::new();
     let mut root_package = None;
@@ -197,7 +256,10 @@ pub(super) fn parse_workspace(workspace_root: &Path) -> Result<WorkspaceManifest
             if !member_manifest.exists() {
                 continue;
             }
-            let member_toml = read_toml(&member_manifest)?;
+            let member_toml = read_toml(
+                &source_tree(tree_of(workspace_root, &member_dir)),
+                &member_manifest,
+            )?;
             let Some(pkg) = member_toml.get("package") else {
                 continue;
             };
@@ -234,6 +296,8 @@ pub(super) fn parse_workspace(workspace_root: &Path) -> Result<WorkspaceManifest
     for m in &members {
         enqueue(&mut queue, m);
     }
+    let canonical_ws_root =
+        canonical_dir(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
     while let Some((referrer_dir, rel)) = queue.pop() {
         // Lexical normalize (not canonicalize): `manifest_dir` must share a
         // textual prefix with `workspace_root` for lib/default.nix's
@@ -241,10 +305,15 @@ pub(super) fn parse_workspace(workspace_root: &Path) -> Result<WorkspaceManifest
         let dir = normalize_path(&referrer_dir.join(&rel));
         let manifest = dir.join("Cargo.toml");
         // Missing manifest: leave for the main loop to error if referenced.
-        let Ok(toml_str) = std::fs::read_to_string(&manifest) else {
+        let dep_canon = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        let tree = if allow_external_path_deps && !dep_canon.starts_with(&canonical_ws_root) {
+            &dir
+        } else {
+            tree_of(workspace_root, &dir)
+        };
+        let Some(toml) = read_toml_if_any(&source_tree(tree), &manifest)? else {
             continue;
         };
-        let toml: toml::Value = parse_toml(&toml_str, manifest.display())?;
         let Some(pkg) = toml.get("package") else {
             continue;
         };
@@ -252,11 +321,13 @@ pub(super) fn parse_workspace(workspace_root: &Path) -> Result<WorkspaceManifest
         // entries against that workspace's tables; find_root them so we can
         // follow its transitive path deps. In-workspace deps hit our own
         // tables, so the common case is unchanged.
-        let dep_canon = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
-        let (dep_ws_deps, dep_ws_pkg) = if dep_canon.starts_with(workspace_root) {
+        let (dep_ws_deps, dep_ws_pkg) = if dep_canon.starts_with(&canonical_ws_root) {
             (workspace_deps.clone(), ws_pkg.clone())
         } else {
-            find_workspace_for(&dir)
+            match find_workspace_for(&dir) {
+                Err(e) if inherits(&toml) => return Err(e),
+                tables => tables.unwrap_or_default(),
+            }
         };
         let m = parse_member_manifest(&toml, pkg, &dir, &dep_ws_deps, &dep_ws_pkg)?;
         if member_names.contains(m.name.as_str()) || path_deps.contains_key(&m.name) {
@@ -633,7 +704,7 @@ pub(super) struct GitCheckout {
 
 impl GitCheckout {
     pub(super) fn scan(root: &Path) -> Result<Self, String> {
-        let root_toml = read_toml(&root.join("Cargo.toml"))
+        let root_toml = read_toml(root, &root.join("Cargo.toml"))
             .map_err(|e| format!("git checkout {}: {e}", root.display()))?;
         let workspace_table = root_toml.get("workspace");
         let (workspace_deps, ws_pkg) = parse_workspace_tables(workspace_table, root);
@@ -661,10 +732,9 @@ impl GitCheckout {
         {
             for member_dir in expand_glob(root, glob_str) {
                 let manifest = member_dir.join("Cargo.toml");
-                let Ok(s) = std::fs::read_to_string(&manifest) else {
+                let Some(toml) = read_toml_if_any(root, &manifest)? else {
                     continue;
                 };
-                let toml: toml::Value = parse_toml(&s, manifest.display())?;
                 push(&toml, &member_dir)?;
             }
         }
@@ -783,6 +853,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tree_of_a_relative_workspace() {
+        assert_eq!(tree_of(Path::new(""), Path::new("m")), Path::new(""));
+        assert_eq!(tree_of(Path::new(""), Path::new("../m")), Path::new("../m"));
+    }
+
+    #[test]
     fn expand_glob_literal() {
         let tmp = std::env::temp_dir().join("cargo-nix-test-glob");
         let member = tmp.join("foo");
@@ -834,7 +910,7 @@ mod tests {
             "#,
         )
         .unwrap();
-        let ws = parse_workspace(dir).unwrap();
+        let ws = parse_workspace(dir, false).unwrap();
         let root = ws.root_package.expect("root package");
         let mut got: Vec<(String, String, bool)> = root
             .test_targets
@@ -866,7 +942,7 @@ mod tests {
             "#,
         )
         .unwrap();
-        let ws = parse_workspace(dir).unwrap();
+        let ws = parse_workspace(dir, false).unwrap();
         let names: Vec<String> = ws
             .root_package
             .unwrap()
@@ -905,7 +981,7 @@ mod tests {
             "#,
         )
         .unwrap();
-        let ws = parse_workspace(tmp.path()).unwrap();
+        let ws = parse_workspace(tmp.path(), false).unwrap();
         let names: Vec<&str> = ws.members.iter().map(|m| m.name.as_str()).collect();
         assert!(names.contains(&"a"), "members = {names:?}");
         assert!(names.contains(&"b"), "members = {names:?}");
@@ -947,7 +1023,7 @@ mod tests {
             "vendor/vendored",
             "[package]\nname = \"vendored\"\nversion = \"0.1.0\"\n",
         );
-        let ws = parse_workspace(tmp.path()).unwrap();
+        let ws = parse_workspace(tmp.path(), false).unwrap();
         assert!(
             ws.path_deps.contains_key("vendored"),
             "inherited path dep must be discoverable; path_deps = {:?}",
