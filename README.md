@@ -49,9 +49,12 @@ The plugin reads `Cargo.lock` plus the sparse registry index directly — no
 crate's index entry (a few hundred bytes) into `$CARGO_HOME` and reuses it
 on later runs.
 
-If you already redirect cargo to a mirror (`CARGO_REGISTRIES_CRATES_IO_INDEX`
-or `[source.crates-io] replace-with` in `.cargo/config.toml`), the resolver
-picks that up too:
+`Cargo.toml` and `Cargo.lock` must not be symlinks that leave the source
+tree, so a `src` built as a symlink farm won't evaluate.
+
+Mirrors configured for cargo are picked up too, via
+`CARGO_REGISTRIES_CRATES_IO_INDEX` or `[source.<name>] replace-with` in
+`.cargo/config.toml`:
 
 ```toml
 # .cargo/config.toml — used by both cargo and the plugin
@@ -59,7 +62,18 @@ picks that up too:
 replace-with = "mirror"
 [source.mirror]
 registry = "sparse+https://artifactory.example/api/cargo/crates/index/"
+
+# any other registry
+[source.internal]
+registry = "sparse+https://registry.example/index/"
+replace-with = "internal-mirror"
+[registries.internal-mirror]
+index = "sparse+https://artifactory.example/api/cargo/internal/index/"
 ```
+
+This only redirects index lookups. Crate files are still downloaded from the
+original registry (see `extraRegistries`). Index credentials are read from the
+host's `machine` entry in `~/.netrc` and only sent over https.
 
 If every index lookup fails (e.g. egress to `index.crates.io` is blocked and
 no mirror is configured), evaluation fails rather than silently producing
@@ -115,6 +129,9 @@ cargoNix = cargo-nix-plugin.lib {
   cargoHome = ./.cargo-index;   # pre-warmed by cargo-nix-prefetch
 };
 ```
+
+With `cargoHome` set, `$CARGO_HOME/config.toml` is ignored during evaluation.
+Put mirrors in the workspace's `.cargo/config.toml` instead.
 
 You can also wrap this in a fixed-output derivation if you'd rather pin the
 cache by hash than check it in.
@@ -406,7 +423,7 @@ compiles too — `extraCfgs` only affects dependency resolution.
   ```
 
   For other Nix versions, build the matching per-version attribute, e.g.
-  `.#cargo-nix-plugin-nix_2_31` to pair with `nixVersions.nix_2_31`. The
+  `.#cargo-nix-plugin-nix_2_35` to pair with `nixVersions.nix_2_35`. The
   flake's `nixVersions` set (in `flake.nix`) lists what's currently built;
   Nix >= 2.30 is required.
 

@@ -167,6 +167,9 @@ let
         against this checkout.
       '';
 
+  # A URL for a message: all before its last `@` may be a login, and is hidden.
+  redacted = url: if lib.hasInfix "@" url then "***@" + lib.last (lib.splitString "@" url) else url;
+
   # Build the target description from stdenv if not provided
   defaultTarget = makeDefaultTarget stdenv.hostPlatform;
 
@@ -276,7 +279,7 @@ let
         rev = builtins.elemAt hashSplit 1;
       in
       if hashSplit == null then
-        throw "cargo-nix-plugin: git source '${raw}' in Cargo.lock has no #rev"
+        throw "cargo-nix-plugin: git source '${redacted raw}' in Cargo.lock has no #rev"
       else
         {
           name = "${url}#${rev}";
@@ -388,11 +391,18 @@ let
       # source.path is absolute (e.g. /nix/store/.../harmonia/harmonia-client)
       # workspaceRoot is absolute (e.g. /nix/store/.../harmonia)
       workspaceRoot = resolved.workspaceRoot;
-      sourcePath = crateInfo.source.path or workspaceRoot;
+      sourcePath =
+        crateInfo.source.path
+          or (throw "cargo-nix-plugin: ${crateInfo.crateName} is from an unsupported kind of source");
       # Strip workspace root prefix to get relative path (e.g. "harmonia-client")
       relPath = lib.removePrefix (workspaceRoot + "/") sourcePath;
       isSubdir = relPath != sourcePath && relPath != "";
-      ls = localSrc (if isSubdir then relPath else "");
+      inWorkspace = lib.hasPrefix (workspaceRoot + "/") (sourcePath + "/");
+      ls = lib.throwIfNot (inWorkspace || allowExternalPathDeps) ''
+        cargo-nix-plugin: ${crateInfo.crateName} at ${sourcePath} is outside the
+        workspace root ${workspaceRoot}, which would be built in its place. Move it
+        into the workspace, or supply its `src` and set `allowExternalPathDeps`.
+      '' (localSrc (if isSubdir then relPath else ""));
     in
     if sourceType == "local" then
       # Accept legacy `localSrc` overrides that return a bare path/derivation.
@@ -405,7 +415,9 @@ let
         }
     else if sourceType == "crates-io" then
       {
-        workspace_member = null;
+        # As in cargo, a registry crate is the package at the top of its
+        # download. A search could find another one below it.
+        workspace_member = ".";
         src = pkgs.fetchurl {
           name = "${crateInfo.crateName}-${crateInfo.version}.tar.gz";
           url = "https://static.crates.io/crates/${crateInfo.crateName}/${crateInfo.crateName}-${crateInfo.version}.crate";
@@ -418,13 +430,13 @@ let
         reg =
           extraRegistries.${index} or (throw ''
             crate ${crateInfo.crateName}-${crateInfo.version} is from
-            registry ${index}, which is not configured. Add an entry
+            registry ${redacted index}, which is not configured. Add an entry
             to `extraRegistries`.
           '');
         fetch = reg.fetchurl or pkgs.fetchurl;
       in
       {
-        workspace_member = null;
+        workspace_member = ".";
         src = fetch {
           name = "${crateInfo.crateName}-${crateInfo.version}.tar.gz";
           url = "${reg.dl}/${crateInfo.crateName}/${crateInfo.version}/download";
@@ -552,6 +564,9 @@ let
         inherit (crateInfo) crateName version;
         sha256 = crateInfo.sha256 or "";
         inherit (crateSrc) src;
+        # Part of the artifact id. Not a local path, which moves with the checkout:
+        # cargo allows only one local package of a name and version.
+        sourceId = builtins.toJSON (removeAttrs (lib.defaultTo { } (crateInfo.source or null)) [ "path" ]);
         authors = crateInfo.authors or [ ];
         inherit
           dependencies

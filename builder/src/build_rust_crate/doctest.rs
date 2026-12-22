@@ -69,7 +69,7 @@ fn doctest_args(
         "--test".into(),
         "--crate-name".into(),
         crate_name.into(),
-        lib_src.into(),
+        super::util::source_arg(lib_src),
     ];
 
     // Only Rust-linkable crate types make sense for a doc target; a bin/
@@ -136,7 +136,7 @@ mod tests {
         RustcFlags {
             base: vec![
                 "--extern".into(),
-                "serde=target/deps/libserde-abc.rlib".into(),
+                "serde=/nix/store/serde-lib/lib/libserde-abc.rlib".into(),
                 "--cfg".into(),
                 "feature=\"std\"".into(),
                 "--edition".into(),
@@ -188,7 +188,7 @@ mod tests {
         assert!(has_pair(
             &args,
             "--extern",
-            "serde=target/deps/libserde-abc.rlib"
+            "serde=/nix/store/serde-lib/lib/libserde-abc.rlib"
         ));
         assert!(has_pair(&args, "--cfg", "feature=\"std\""));
         assert!(has_pair(&args, "--edition", "2021"));

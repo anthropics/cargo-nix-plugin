@@ -81,8 +81,11 @@ fn validate_and_resolve(input: &PluginInput) -> Result<crate::resolve::Workspace
                 .parent()
                 .ok_or_else(|| format!("Cannot determine parent directory of {manifest_path}"))?;
             let lock_path = workspace_root.join("Cargo.lock");
-            let cargo_lock_str = std::fs::read_to_string(&lock_path)
-                .map_err(|e| format!("Failed to read {}: {e}", lock_path.display()))?;
+            let cargo_lock_str = crate::lockfile::read_in_tree(
+                &crate::lockfile::source_tree(workspace_root),
+                &lock_path,
+            )
+            .map_err(|e| format!("Failed to read {}: {e}", lock_path.display()))?;
 
             let cargo_home = input
                 .cargo_home
@@ -98,11 +101,18 @@ fn validate_and_resolve(input: &PluginInput) -> Result<crate::resolve::Workspace
             let crates_io_index =
                 crate::registry::resolve_crates_io_index(None, workspace_root, &cargo_home);
 
+            let replaced = crate::registry::resolve_registry_replacements(
+                workspace_root,
+                &cargo_home,
+                &crates_io_index,
+            );
+
             crate::lockfile_resolve::resolve_from_lockfile(
                 workspace_root,
                 &cargo_lock_str,
                 &cargo_home,
                 &crates_io_index,
+                &replaced,
                 &input.target,
                 &input.root_features,
                 input.no_default_features,
@@ -149,7 +159,10 @@ pub unsafe extern "C" fn resolve_cargo_workspace(
         }
     };
 
-    match validate_and_resolve(&input) {
+    // A panic that left this function would abort the evaluator.
+    let resolved = std::panic::catch_unwind(|| validate_and_resolve(&input))
+        .unwrap_or_else(|_| Err("the resolver panicked; see the message above".to_string()));
+    match resolved {
         Ok(result) => {
             let json = serde_json::to_string(&result).unwrap();
             let cstr = CString::new(json).unwrap();
@@ -157,7 +170,8 @@ pub unsafe extern "C" fn resolve_cargo_workspace(
             0
         }
         Err(e) => {
-            let msg = CString::new(e).unwrap();
+            let msg = CString::new(e)
+                .unwrap_or_else(|_| CString::new("error message contained a NUL byte").unwrap());
             unsafe { *err_out = msg.into_raw() };
             1
         }
@@ -199,6 +213,52 @@ mod tests {
             windows: false,
             extra_cfgs: vec![],
         }
+    }
+
+    /// `Cargo.lock` is read beside the manifest. A link that leads it out of
+    /// the workspace is refused before the read, unless it stays in the same
+    /// store object.
+    #[test]
+    fn a_lockfile_that_links_out_of_the_workspace_is_not_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp
+            .path()
+            .join("nix/store/0123456789abcdfghijklmnpqrsvwxyz-src/ws");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(ws.join("src/lib.rs"), "").unwrap();
+        std::fs::write(tmp.path().join("nix/store/outside"), "s3cret").unwrap();
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("../../outside", ws.join("Cargo.lock")).unwrap();
+
+        let input = PluginInput {
+            metadata: None,
+            cargo_lock: None,
+            manifest_path: Some(ws.join("Cargo.toml").to_string_lossy().into_owned()),
+            target: linux_x86_64(),
+            root_features: vec![],
+            no_default_features: false,
+            cargo_home: None,
+            git_sources: Default::default(),
+            allow_external_path_deps: false,
+        };
+        let err = validate_and_resolve(&input).unwrap_err();
+        assert!(
+            err.contains("Cargo.lock: its real path is outside"),
+            "{err}"
+        );
+
+        std::fs::remove_file(ws.join("Cargo.lock")).unwrap();
+        std::fs::write(
+            ws.join("../Cargo.lock"),
+            "[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("../Cargo.lock", ws.join("Cargo.lock")).unwrap();
+        validate_and_resolve(&input).unwrap();
     }
 
     /// Lockfile resolve: resolve this crate's workspace from Cargo.lock +

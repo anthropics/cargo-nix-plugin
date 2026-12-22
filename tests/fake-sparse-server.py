@@ -4,13 +4,17 @@
 Used by remote-sparse-test.nix to exercise the plugin's HTTP fallback
 inside the nix sandbox, where no outbound network is available.
 
-Usage: fake-sparse-server.py <port-file> <access-log> <docroot> [--fail-mode MODE]
+Usage: fake-sparse-server.py <port-file> <access-log> <docroot>
+                             [--fail-mode MODE] [--auth-log FILE]
 
 Writes the kernel-allocated listening port to <port-file> as soon as
 the socket is bound, so the caller can block on `[[ -s $PORT_FILE ]]`
 instead of sleep-polling. Each request path is appended to
 <access-log>, one per line, so the test can assert that the plugin
 actually hit the server rather than silently reading a local cache.
+With --auth-log, each request's path and `Authorization` header (`-`
+when there is none) are also appended to FILE, one request per line,
+so a test can see which credentials the plugin sent.
 
 Fail modes (for retry tests):
 
@@ -49,6 +53,11 @@ def main() -> None:
         help="serve over HTTPS with this PEM cert (key in --tls-key)",
     )
     parser.add_argument("--tls-key", default=None)
+    parser.add_argument(
+        "--auth-log",
+        default=None,
+        help="append each request's path and Authorization header to FILE",
+    )
     args = parser.parse_args()
 
     fail_kind: str | None = None
@@ -81,6 +90,9 @@ def main() -> None:
             self.wfile.write(body)
 
         def do_GET(self):
+            if args.auth_log:
+                with open(args.auth_log, "a") as f:
+                    f.write(f"{self.path} {self.headers.get('Authorization', '-')}\n")
             if self.path == "/config.json":
                 return self._serve_config()
             remaining = fail_remaining.setdefault(self.path, fail_count)

@@ -108,6 +108,7 @@ lib.makeOverridable
         "procMacro"
         "type"
         "sha256"
+        "sourceId"
         "workspace_member"
         "description"
         "homepage"
@@ -117,6 +118,7 @@ lib.makeOverridable
         "repository"
         "rust-version"
         "plugin"
+        "prePhases"
       ];
       extraDerivationAttrs = removeAttrs crate processedAttrs;
 
@@ -284,25 +286,21 @@ lib.makeOverridable
         libName = if crate ? libName then crate.libName else crate.crateName;
         libPath = lib.optionalString (crate ? libPath) crate.libPath;
 
+        # Names the crate's artifacts and symbols, so two packages must not
+        # share it. JSON keeps one field from running into the next.
         metadata =
           let
-            mkRustcFeatureArgs = lib.concatMapStringsSep " " (f: ''--cfg feature=\"${f}\"'');
-            depsMetadata = lib.foldl' (str: dep: str + dep.metadata) "" (
-              (map lib.getLib dependencies_) ++ (map lib.getLib buildDependencies_)
-            );
-            hashedMetadata = builtins.hashString "sha256" (
-              crateName
-              + "-"
-              + crateVersion
-              + "___"
-              + toString (mkRustcFeatureArgs crateFeatures)
-              + "___"
-              + depsMetadata
-              + "___"
-              + stdenv.hostPlatform.rust.rustcTarget
-            );
+            idsOf = map (dep: (lib.getLib dep).metadata);
+            identity = {
+              inherit crateName crateVersion crateFeatures;
+              source = crate.sourceId or null;
+              sha256 = crate.sha256 or null;
+              dependencies = idsOf dependencies_;
+              buildDependencies = idsOf buildDependencies_;
+              target = stdenv.hostPlatform.rust.rustcTarget;
+            };
           in
-          lib.substring 0 10 hashedMetadata;
+          lib.substring 0 32 (builtins.hashString "sha256" (builtins.toJSON identity));
 
         build = crate.build or "";
         # lib/default.nix omits this for git deps with no known sub-path; null
@@ -369,12 +367,30 @@ lib.makeOverridable
         };
         buildPlatform.rustcTargetSpec = stdenv.buildPlatform.rust.rustcTargetSpec;
 
+        # An archive is unpacked beside .attrs.json, the builder's settings, and
+        # can overwrite it. Read them from a copy whose name it cannot guess.
+        prePhases = [ "copyAttrsPhase" ] ++ lib.toList (crate.prePhases or [ ]);
+        copyAttrsPhase = ''
+          attrsCopy=$(mktemp)
+          cat "$NIX_ATTRS_JSON_FILE" > "$attrsCopy"
+          export NIX_ATTRS_JSON_FILE=$attrsCopy
+        '';
+
         # `locate` resolves/auto-discovers workspace_member; `configure`
         # writes target/hook-env with the CARGO_*/OUT_DIR snapshot. Sourcing
         # it here lets hooks observe the same env the old shell builder set;
         # genericBuild keeps cwd/exports across phases.
+        #
+        # The source must not bring a target/, which the builder treats as its
+        # own output, or a link named rustc or rustdoc, which can make that tool
+        # take its libraries and linker from the crate.
         configurePhase = ''
-          cd "$(build-rust-crate locate)"
+          crateRoot=$(build-rust-crate locate)
+          cd "$crateRoot"
+          rm -rf target
+          for tool in rustc rustdoc; do
+            if [ -L $tool ]; then rm $tool; fi
+          done
           runHook preConfigure
           build-rust-crate configure
           source target/hook-env

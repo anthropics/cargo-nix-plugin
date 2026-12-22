@@ -30,6 +30,7 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use cargo_nix_plugin_core::lockfile::{parse_toml, read_in_tree, source_tree};
 use cargo_nix_plugin_core::registry;
 
 fn main() -> ExitCode {
@@ -54,7 +55,7 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             other => {
-                eprintln!("error: unknown argument '{other}'");
+                eprintln!("error: unknown argument '{}'", registry::redacted(other));
                 print_usage();
                 return ExitCode::from(2);
             }
@@ -69,9 +70,15 @@ fn main() -> ExitCode {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."))
         .to_path_buf();
+    let named_by_user = lockfile.is_some();
     let lockfile = lockfile.unwrap_or_else(|| workspace_root.join("Cargo.lock"));
 
-    let cargo_lock = match std::fs::read_to_string(&lockfile) {
+    let cargo_lock = if named_by_user {
+        std::fs::read_to_string(&lockfile)
+    } else {
+        read_in_tree(&source_tree(&workspace_root), &lockfile)
+    };
+    let cargo_lock = match cargo_lock {
         Ok(s) => s,
         Err(e) => {
             eprintln!("error: failed to read {}: {e}", lockfile.display());
@@ -82,14 +89,7 @@ fn main() -> ExitCode {
     // The user's ambient CARGO_HOME — where cargo's own config.toml
     // lives. Always consulted for mirror discovery, regardless of where
     // the cache is written.
-    let ambient_cargo_home = std::env::var_os("CARGO_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .unwrap_or_default()
-                .join(".cargo")
-        });
+    let ambient_cargo_home = registry::ambient_cargo_home();
 
     // Where to write the cache. --output takes precedence; otherwise
     // --cargo-home; otherwise the ambient $CARGO_HOME. Decoupled from
@@ -104,8 +104,12 @@ fn main() -> ExitCode {
         &workspace_root,
         &ambient_cargo_home,
     );
+    // Evaluation looks these up in the cargo home that it is given, so a
+    // replacement that only the ambient one has would not be found there.
+    let replaced =
+        registry::resolve_registry_replacements(&workspace_root, &cargo_home, &crates_io_url);
 
-    let jobs = match collect_jobs(&cargo_lock, &crates_io_url) {
+    let jobs = match collect_jobs(&cargo_lock, &crates_io_url, &replaced) {
         Ok(j) => j,
         Err(e) => {
             eprintln!("error: {e}");
@@ -118,30 +122,24 @@ fn main() -> ExitCode {
         jobs.len(),
         lockfile.display()
     );
-    eprintln!("cargo-nix-prefetch: crates.io index → {crates_io_url}");
+    eprintln!(
+        "cargo-nix-prefetch: crates.io index → {}",
+        registry::redacted(&crates_io_url)
+    );
+    for (own, instead) in &replaced.followed {
+        eprintln!(
+            "cargo-nix-prefetch: replaced index  → {} for {}",
+            registry::redacted(instead),
+            registry::redacted(own)
+        );
+    }
     eprintln!(
         "cargo-nix-prefetch: cache dir       → {}",
         cargo_home.display()
     );
 
     if check_only {
-        let missing: Vec<_> = jobs
-            .iter()
-            .filter(|j| !registry::is_cached(&cargo_home, &j.url, &j.name, &j.version))
-            .collect();
-        if missing.is_empty() {
-            eprintln!("cargo-nix-prefetch: all {} crates cached", jobs.len());
-            return ExitCode::SUCCESS;
-        }
-        eprintln!(
-            "cargo-nix-prefetch: {} of {} crates missing from cache:",
-            missing.len(),
-            jobs.len()
-        );
-        for j in &missing {
-            eprintln!("  {} {}", j.name, j.version);
-        }
-        return ExitCode::FAILURE;
+        return report_missing(&cargo_home, &jobs);
     }
 
     if let Err(e) = std::fs::create_dir_all(&cargo_home) {
@@ -149,13 +147,32 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    match registry::prefetch_index(&cargo_home, &jobs) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("error: {e}");
-            ExitCode::FAILURE
-        }
+    if let Err(e) = registry::prefetch_index(&cargo_home, &jobs) {
+        eprintln!("error: {e}");
+        return ExitCode::FAILURE;
     }
+    report_missing(&cargo_home, &jobs)
+}
+
+/// Succeeds if every job's entry is in the cache.
+fn report_missing(cargo_home: &Path, jobs: &[registry::PrefetchJob]) -> ExitCode {
+    let missing: Vec<_> = jobs
+        .iter()
+        .filter(|j| !registry::is_cached(cargo_home, &j.url, &j.name, &j.version))
+        .collect();
+    if missing.is_empty() {
+        eprintln!("cargo-nix-prefetch: all {} crates cached", jobs.len());
+        return ExitCode::SUCCESS;
+    }
+    eprintln!(
+        "cargo-nix-prefetch: {} of {} crates missing from cache:",
+        missing.len(),
+        jobs.len()
+    );
+    for j in &missing {
+        eprintln!("  {} {}", j.name, j.version);
+    }
+    ExitCode::FAILURE
 }
 
 /// Map every registry package in Cargo.lock to a `(index_url, name)`
@@ -163,6 +180,7 @@ fn main() -> ExitCode {
 fn collect_jobs(
     cargo_lock: &str,
     crates_io_url: &str,
+    replaced: &registry::RegistryReplacements,
 ) -> Result<Vec<registry::PrefetchJob>, String> {
     #[derive(serde::Deserialize)]
     struct Lock {
@@ -177,12 +195,14 @@ fn collect_jobs(
         source: Option<String>,
     }
 
-    let lock: Lock =
-        toml::from_str(cargo_lock).map_err(|e| format!("failed to parse Cargo.lock: {e}"))?;
+    let lock: Lock = parse_toml(cargo_lock, "Cargo.lock")?;
 
+    replaced.warn_ignored(lock.package.iter().filter_map(|p| p.source.as_deref()));
     let mut jobs = Vec::new();
     for pkg in lock.package {
-        let Some(url) = registry::source_to_index_url(pkg.source.as_deref(), crates_io_url) else {
+        let Some(url) =
+            registry::source_to_index_url(pkg.source.as_deref(), crates_io_url, replaced)
+        else {
             continue; // path/git
         };
         // No de-dup here: prefetch_index merges by (url, name) itself

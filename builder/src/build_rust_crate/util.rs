@@ -56,8 +56,35 @@ pub fn echo_cmd(cmd: &Command) {
     eprintln!(" {prog} {}", args.join(" "));
 }
 
+/// A source file's `path`, in a form that cannot be taken for an option.
+pub fn source_arg(path: &str) -> String {
+    if path.starts_with(['-', '@']) {
+        format!("./{path}")
+    } else {
+        path.into()
+    }
+}
+
+/// Fail early if a manifest names a source file that is missing. rustc would
+/// too, but the wording of its error changes between versions.
+pub fn require_source(path: &str) -> Result<(), Box<dyn std::error::Error>> {
+    if std::path::Path::new(path).exists() {
+        Ok(())
+    } else {
+        Err(format!("source file {path} does not exist").into())
+    }
+}
+
 /// Run a command, printing it if verbose. Exits on failure.
 pub fn run_cmd(cmd: &mut Command, verbose: bool) -> Result<(), Box<dyn std::error::Error>> {
+    // rustc and rustdoc replace `@file` with that file's lines, wherever it
+    // stands, and several arguments come from the crate's manifest.
+    if let Some(arg) = cmd
+        .get_args()
+        .find(|arg| arg.as_encoded_bytes().starts_with(b"@"))
+    {
+        return Err(format!("{arg:?} would be read as a file of compiler options").into());
+    }
     inherit_jobserver(cmd);
     if verbose {
         echo_cmd(cmd);
