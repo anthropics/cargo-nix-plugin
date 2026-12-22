@@ -208,24 +208,29 @@ fn lookup_crate_inner(
         .ok_or_else(|| format!("crate '{name}' not found in remote index '{url}'"))
 }
 
-/// The host a request to this registry URL actually connects to — the
-/// URI authority's host as the HTTP client parses it, i.e. with any
-/// `user:pass@` userinfo and `:port` removed and an IPv6 literal's brackets
-/// dropped. e.g. `sparse+https://index.crates.io/` → `index.crates.io`,
-/// `sparse+http://mirror:8081/` → `mirror`, `https://[::1]:8080/` → `::1`,
-/// `https://decoy:x@mirror/` → `mirror` (not `decoy`).
+/// The `.netrc` lookup key for a request to this registry URL: the host it
+/// actually connects to — the URI authority's host as the HTTP client parses
+/// it, i.e. with any `user:pass@` userinfo and `:port` removed and an IPv6
+/// literal's brackets dropped. e.g. `sparse+https://index.crates.io/` →
+/// `index.crates.io`, `https://mirror:8081/` → `mirror`,
+/// `https://[::1]:8080/` → `::1`, `https://decoy:x@mirror/` → `mirror` (not
+/// `decoy`).
 ///
-/// This is the `.netrc` lookup key, so it must agree with where the
-/// credentials are then sent: taking everything before the first `:` would
-/// key `https://internal-host:x@elsewhere/` on `internal-host` while the
-/// request — and the `Authorization` header — goes to `elsewhere`.
+/// The key must agree with where the credentials are then sent: taking
+/// everything before the first `:` would key
+/// `https://internal-host:x@elsewhere/` on `internal-host` while the request
+/// — and the `Authorization` header — goes to `elsewhere`.
+///
+/// `None` — no key, hence no credentials — for anything but `https`: a
+/// plain-`http` index is fetched anonymously rather than have a password
+/// sent in clear.
 fn host_from_url(url: &str) -> Option<String> {
     let url = url
         .strip_prefix("sparse+")
         .or_else(|| url.strip_prefix("registry+"))
         .unwrap_or(url);
     let uri: http::Uri = url.parse().ok()?;
-    if !matches!(uri.scheme_str(), Some("http" | "https")) {
+    if uri.scheme_str() != Some("https") {
         return None;
     }
     let host = uri.host()?;
@@ -236,8 +241,9 @@ fn host_from_url(url: &str) -> Option<String> {
     (!host.is_empty()).then(|| host.to_owned())
 }
 
-/// Look up credentials for a URL's host in ~/.netrc (or $NETRC).
-/// Returns `Some((login, password))` if found.
+/// Look up credentials for an `https` URL's host in ~/.netrc (or $NETRC).
+/// Returns `Some((login, password))` if that host has its own `machine`
+/// entry — see [`netrc_credentials_for_host`].
 fn netrc_credentials_for_url(url: &str) -> Option<(String, String)> {
     let host = host_from_url(url)?;
 
@@ -249,14 +255,16 @@ fn netrc_credentials_for_url(url: &str) -> Option<(String, String)> {
     let reader = std::io::BufReader::new(file);
     let netrc = netrc::Netrc::parse(reader).ok()?;
 
-    // Look for exact machine match, then fall back to default.
-    let machine = netrc
-        .hosts
-        .iter()
-        .find(|(name, _)| *name == host)
-        .map(|(_, m)| m)
-        .or(netrc.default.as_ref())?;
+    netrc_credentials_for_host(&netrc, &host)
+}
 
+/// The credentials `netrc` holds for exactly `host`: its `machine` entry,
+/// never the `default` one. The URL being fetched comes from the workspace
+/// under evaluation (a `Cargo.lock` `source`, a `.cargo/config.toml`
+/// `replace-with`), so falling back to `default` would hand that entry's
+/// credentials to any host a lockfile cares to name.
+fn netrc_credentials_for_host(netrc: &netrc::Netrc, host: &str) -> Option<(String, String)> {
+    let machine = &netrc.hosts.iter().find(|(name, _)| name == host)?.1;
     Some((machine.login.clone(), machine.password.clone()?))
 }
 
@@ -848,7 +856,11 @@ fn classify_status(status: u16, headers: &http::HeaderMap, name: &str, url: &str
         404 => FetchError::Permanent(format!(
             "crate '{name}' not found in remote index '{url}' (HTTP 404)"
         )),
-        // Other 4xx (400, 401, 403, ...) — permanent client/auth errors.
+        // Other 4xx — permanent client/auth errors.
+        401 | 403 => FetchError::Permanent(format!(
+            "{msg}; credentials are only read from a `machine` entry for the host in ~/.netrc, \
+             and only sent over https"
+        )),
         400..=499 => FetchError::Permanent(msg),
         // make_remote_request() injects If-None-Match from the on-disk
         // cache; we only get here when lookup_version() already found the
@@ -1407,7 +1419,7 @@ mod tests {
             Some("artifactory.example.com")
         );
         assert_eq!(
-            host_from_url("sparse+http://mirror.example:8081/index/").as_deref(),
+            host_from_url("sparse+https://mirror.example:8081/index/").as_deref(),
             Some("mirror.example")
         );
         // userinfo is not the host: the key must be where the request goes
@@ -1424,10 +1436,43 @@ mod tests {
             host_from_url("sparse+https://[2001:db8::1]:8081/").as_deref(),
             Some("2001:db8::1")
         );
-        assert_eq!(host_from_url("http://[::1]/index/").as_deref(), Some("::1"));
-        // not an http(s) URL → no netrc lookup at all
+        assert_eq!(
+            host_from_url("https://[::1]/index/").as_deref(),
+            Some("::1")
+        );
+        // not https → no netrc lookup at all: credentials never go in clear
+        assert_eq!(
+            host_from_url("sparse+http://mirror.example:8081/index/"),
+            None
+        );
+        assert_eq!(host_from_url("http://[::1]/index/"), None);
         assert_eq!(host_from_url("file:///srv/index/"), None);
         assert_eq!(host_from_url("sparse+ftp://mirror.example/"), None);
+    }
+
+    #[test]
+    fn test_netrc_credentials_for_host() {
+        let netrc = netrc::Netrc::parse(std::io::Cursor::new(
+            "machine mirror.example login ci password s3cret\n\
+             machine nopass.example login anonymous\n\
+             default login fallback password catchall\n",
+        ))
+        .unwrap();
+        assert_eq!(
+            netrc_credentials_for_host(&netrc, "mirror.example"),
+            Some(("ci".to_owned(), "s3cret".to_owned()))
+        );
+        // a machine entry without a password yields nothing (Basic auth needs both)
+        assert_eq!(netrc_credentials_for_host(&netrc, "nopass.example"), None);
+        // an unlisted host gets nothing — in particular not the `default` entry
+        assert_eq!(
+            netrc_credentials_for_host(&netrc, "elsewhere.example"),
+            None
+        );
+        assert_eq!(
+            netrc_credentials_for_host(&netrc, "mirror.example.evil.example"),
+            None
+        );
     }
 
     /// Integration test: fetch a crate from the remote sparse index into
