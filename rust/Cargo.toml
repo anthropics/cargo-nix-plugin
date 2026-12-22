@@ -14,7 +14,7 @@ cargo-platform = "0.3"
 toml = "1.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["unbounded_depth"] }
-base64 = "0.22"
+base64 = "0.23"
 tame-index = { version = "0.26", default-features = false }
 # Already pulled by tame-index; direct dep for VersionReq in lockfile disambiguation.
 semver = "1"
@@ -25,7 +25,7 @@ http = "1"
 netrc = "0.4"
 # Jitter for retry backoff. Already a transitive dep via ureq/tame-index;
 # direct entry pins it explicitly.
-getrandom = "0.3"
+getrandom = "0.4"
 # RFC 7231 / 9110 HTTP-date parsing for Retry-After. ~5KB, no deps.
 httpdate = "1"
 # Atomic NamedTempFile-then-persist for cross-process-safe index cache writes.
