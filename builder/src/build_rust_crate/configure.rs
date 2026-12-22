@@ -747,9 +747,15 @@ fn find_matching_cargo_toml(
         (name_fits && version_fits).then_some(true)
     };
 
-    let mut found: Vec<(PathBuf, bool)> = walk_files(root)?
+    let mut manifests = walk_files(root)?;
+    manifests.retain(|entry| entry.file_name() == Some(std::ffi::OsStr::new("Cargo.toml")));
+    // A source without any manifest is built from what the derivation says.
+    if manifests.is_empty() {
+        return Ok(root.to_path_buf());
+    }
+
+    let mut found: Vec<(PathBuf, bool)> = manifests
         .into_iter()
-        .filter(|entry| entry.file_name() == Some(std::ffi::OsStr::new("Cargo.toml")))
         // The walk follows links, which can lead out of `root`, so one directory
         // can turn up under several names.
         .filter_map(|entry| {
@@ -1178,6 +1184,9 @@ mod tests {
                 .map(|d| d.strip_prefix(&tmp).unwrap().display().to_string())
                 .map_err(|e| e.to_string().replace(&tmp.display().to_string(), ""))
         };
+
+        // no manifest at all
+        assert_eq!(find("1.0.0"), Ok(String::new()));
 
         write("", "[workspace]\nmembers = [\"a\"]\n");
         write("a", &package("dep", "\"1.0.0\""));

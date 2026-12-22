@@ -378,7 +378,8 @@ lib.makeOverridable
         # own output, or a link named rustc or rustdoc, which can make that tool
         # take its libraries and linker from the crate.
         configurePhase = ''
-          cd "$(build-rust-crate locate)"
+          crateRoot=$(build-rust-crate locate)
+          cd "$crateRoot"
           rm -rf target
           find . -maxdepth 1 -type l \( -name rustc -o -name rustdoc \) -delete
           runHook preConfigure
