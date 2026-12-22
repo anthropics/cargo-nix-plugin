@@ -130,4 +130,15 @@ pkgs.runCommand "cargo-nix-plugin-planted-files-test" {
     expectedBuilderLogEntries = [ "has an '='" ];
   };
   refusals = lib.mapAttrsToList refuse refused;
+  archive = buildRustCrate {
+    crateName = "planted-attrs";
+    version = "1.0.0";
+    workspace_member = ".";
+    src = pkgs.runCommand "planted-attrs.tar.gz" { } ''
+      mkdir top; cd top
+      install -D /dev/null crate/src/lib.rs
+      echo planted > .attrs.json
+      tar czf $out crate .attrs.json
+    '';
+  };
 } "touch $out"
