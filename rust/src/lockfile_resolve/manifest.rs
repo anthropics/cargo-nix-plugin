@@ -22,8 +22,44 @@ pub(super) struct WorkspaceManifest {
     /// Local `path = "..."` dependencies that are NOT in [workspace].members.
     /// Cargo.lock gives them `source = None` (same as members) but no path,
     /// so we must discover them by walking referrers' `[dependencies].path`
-    /// fields. Keyed by package name.
-    pub(super) path_deps: HashMap<String, WorkspaceMember>,
+    /// fields. One per directory: several can bear one name.
+    pub(super) path_deps: Vec<WorkspaceMember>,
+}
+
+impl WorkspaceManifest {
+    /// The local package that Cargo.lock has as `name` at `version`, and whether
+    /// it is a listed member. `only_one_locked` says that Cargo.lock has no other
+    /// local package of the name.
+    pub(super) fn find_local(
+        &self,
+        name: &str,
+        version: &str,
+        only_one_locked: bool,
+    ) -> Result<Option<(&WorkspaceMember, bool)>, String> {
+        let is_named = |m: &&WorkspaceMember| m.name == name;
+        let listed: Vec<_> = self.members.iter().filter(is_named).collect();
+        let others: Vec<_> = self.path_deps.iter().filter(is_named).collect();
+        // A listed member is always locked, so the only entry of its name is its
+        // own, and a lockfile that was written before the manifest's version
+        // changed still resolves. Of any other directory that cannot be said: the
+        // entry's own may be one that the walk did not reach.
+        if let ([member], true) = (listed.as_slice(), only_one_locked) {
+            return Ok(Some((member, true)));
+        }
+        let listed = listed.into_iter().map(|m| (m, true));
+        let mut fits = listed
+            .chain(others.into_iter().map(|m| (m, false)))
+            .filter(|(m, _)| m.may_be_at(version));
+        match (fits.next(), fits.next()) {
+            (Some((one, _)), Some((other, _))) => Err(format!(
+                "{} and {} could both be the local package {name} {version}, and Cargo.lock does not \
+                 say which it means. Give one of them another name or version, or pass `metadata` \
+                 (README, \"Explicit metadata\"), which records cargo's choice.",
+                one.manifest_dir, other.manifest_dir
+            )),
+            (found, _) => Ok(found),
+        }
+    }
 }
 
 /// Fields from `[workspace.package]` that `foo.workspace = true` inherits.
@@ -40,6 +76,8 @@ pub(super) struct WorkspacePackage {
 pub(super) struct WorkspaceMember {
     pub(super) name: String,
     pub(super) version: String,
+    /// The manifest does not write its version out: `version.workspace = true`.
+    pub(super) version_is_inherited: bool,
     pub(super) manifest_dir: String,
     /// Dependencies declared in the member's Cargo.toml (for dep kind/features).
     pub(super) dependencies: Vec<ManifestDep>,
@@ -56,6 +94,18 @@ pub(super) struct WorkspaceMember {
     pub(super) bin_targets: Vec<BinTarget>,
     pub(super) test_targets: Vec<TestTarget>,
     pub(super) authors: Vec<String>,
+}
+
+impl WorkspaceMember {
+    /// Whether this can be the package that Cargo.lock has at `version`. An
+    /// inherited version can be any: which workspace cargo takes it from depends
+    /// on more than is looked at here.
+    pub(super) fn may_be_at(&self, version: &str) -> bool {
+        let parse = |v: &str| semver::Version::parse(v.trim()).ok();
+        self.version_is_inherited
+            || self.version == version
+            || (parse(&self.version).is_some() && parse(&self.version) == parse(version))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -277,8 +327,14 @@ pub(super) fn parse_workspace(
 
     // Discover non-member path dependencies by walking `path = "..."` edges
     // outward from members; Cargo.lock records no path for them.
-    let mut path_deps: HashMap<String, WorkspaceMember> = HashMap::new();
-    let member_names: HashSet<&str> = members.iter().map(|m| m.name.as_str()).collect();
+    let mut path_deps: Vec<WorkspaceMember> = Vec::new();
+    // Each directory counts once, and is visited once. By its real path: links
+    // can give one directory any number of names, and `members` can list it more
+    // than once ("crates/*" and "crates/a").
+    let real = |dir: &Path| std::fs::canonicalize(dir).unwrap_or_else(|_| normalize_path(dir));
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    members.retain(|m| seen.insert(real(Path::new(&m.manifest_dir))));
+    let mut names: HashSet<String> = members.iter().map(|m| m.name.clone()).collect();
     // Queue of (referrer_dir, dep_path) edges to visit.
     let mut queue: Vec<(PathBuf, String)> = Vec::new();
     let enqueue = |q: &mut Vec<_>, m: &WorkspaceMember| {
@@ -303,6 +359,9 @@ pub(super) fn parse_workspace(
         // textual prefix with `workspace_root` for lib/default.nix's
         // removePrefix. The out-of-tree check canonicalizes separately.
         let dir = normalize_path(&referrer_dir.join(&rel));
+        if !seen.insert(real(&dir)) {
+            continue;
+        }
         let manifest = dir.join("Cargo.toml");
         // Missing manifest: leave for the main loop to error if referenced.
         let dep_canon = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
@@ -330,11 +389,12 @@ pub(super) fn parse_workspace(
             }
         };
         let m = parse_member_manifest(&toml, pkg, &dir, &dep_ws_deps, &dep_ws_pkg)?;
-        if member_names.contains(m.name.as_str()) || path_deps.contains_key(&m.name) {
-            continue;
+        // A second directory of a name counts, but what it names in turn is not
+        // walked, as it never was: that could bring in what cargo does not lock.
+        if names.insert(m.name.clone()) {
+            enqueue(&mut queue, &m);
         }
-        enqueue(&mut queue, &m);
-        path_deps.insert(m.name.clone(), m);
+        path_deps.push(m);
     }
 
     Ok(WorkspaceManifest {
@@ -382,6 +442,7 @@ fn parse_member_manifest(
     let version = inherit_pkg_str(pkg, "version", ws_pkg.version.as_deref())
         .unwrap_or("0.0.0")
         .to_string();
+    let version_is_inherited = pkg.get("version").is_some_and(|v| !v.is_str());
     // Cargo defaults an absent edition to 2015. Keep the existing fallback
     // for an edition field that is present but cannot be resolved.
     let edition = match pkg.get("edition") {
@@ -486,6 +547,7 @@ fn parse_member_manifest(
     Ok(WorkspaceMember {
         name,
         version,
+        version_is_inherited,
         manifest_dir: manifest_dir.to_string_lossy().to_string(),
         dependencies: all_deps,
         build_dependencies: all_build_deps,
@@ -1025,9 +1087,9 @@ mod tests {
         );
         let ws = parse_workspace(tmp.path(), false).unwrap();
         assert!(
-            ws.path_deps.contains_key("vendored"),
+            ws.path_deps.iter().any(|m| m.name == "vendored"),
             "inherited path dep must be discoverable; path_deps = {:?}",
-            ws.path_deps.keys().collect::<Vec<_>>()
+            ws.path_deps.iter().map(|m| &m.name).collect::<Vec<_>>()
         );
     }
 
