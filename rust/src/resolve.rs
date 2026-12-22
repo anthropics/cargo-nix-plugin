@@ -140,7 +140,7 @@ pub struct BinTarget {
     pub path: String,
 }
 
-/// Normalize package name: replace hyphens with underscores (as cargo does).
+/// The crate name that rustc sees for a lib target or a rename: `-` becomes `_`.
 fn normalize_name(name: &str) -> String {
     name.replace('-', "_")
 }
@@ -577,14 +577,13 @@ fn resolve_dependencies(
 
     let activated_opt_deps = activated_optional_deps(pkg, resolved_features);
 
-    // The node's resolved edges, by the normalized name of the package each leads to.
+    // The node's resolved edges, by the exact name of the package each leads to.
     let mut node_dep_lookup: HashMap<String, Vec<(&cargo_metadata::NodeDep, &Package)>> =
         HashMap::new();
     for node_dep in &node.deps {
         if let Some(dep_pkg) = pkgs_by_id.get(&node_dep.pkg) {
-            let normalized = normalize_name(dep_pkg.name.as_ref());
             node_dep_lookup
-                .entry(normalized)
+                .entry(dep_pkg.name.to_string())
                 .or_default()
                 .push((node_dep, dep_pkg));
         }
@@ -608,8 +607,7 @@ fn resolve_dependencies(
             }
         }
 
-        let normalized = normalize_name(&dep.name);
-        let resolved_pkg_id = match node_dep_lookup.get(&normalized).map(Vec::as_slice) {
+        let resolved_pkg_id = match node_dep_lookup.get(&dep.name).map(Vec::as_slice) {
             None => None,
             Some([(only, _)]) => Some(&only.pkg),
             Some(candidates) => {
@@ -875,6 +873,118 @@ mod tests {
                 crate_info.dev_dependencies.len()
             );
         }
+    }
+
+    /// Two packages whose names differ only by `-` and `_` are different
+    /// packages to cargo, and a dependency names exactly one of them. Each
+    /// dependency must resolve to the package it names or to none, never to the
+    /// other.
+    #[test]
+    fn deps_whose_names_differ_by_dash_and_underscore_resolve_apart() {
+        let pkg = |name: &str, dir: &str, deps: serde_json::Value| {
+            serde_json::json!({
+                "name": name,
+                "version": "0.1.0",
+                "id": format!("path+file:///ws/{dir}#{name}@0.1.0"),
+                "source": null,
+                "dependencies": deps,
+                "targets": [{
+                    "kind": ["lib"], "crate_types": ["lib"], "name": name.replace('-', "_"),
+                    "src_path": format!("/ws/{dir}/src/lib.rs"), "edition": "2021",
+                    "doc": true, "doctest": true, "test": true
+                }],
+                "features": {},
+                "manifest_path": format!("/ws/{dir}/Cargo.toml"),
+                "edition": "2021",
+            })
+        };
+        let dep = |name: &str, rename: Option<&str>, kind: Option<&str>, dir: &str| {
+            serde_json::json!({
+                "name": name, "source": null, "req": "*", "kind": kind, "optional": false,
+                "uses_default_features": true, "features": [], "target": null,
+                "rename": rename, "registry": null, "path": format!("/ws/{dir}")
+            })
+        };
+        let app_id = "path+file:///ws/bin#app@0.1.0";
+        let lib_id = "path+file:///ws/lib#util_net@0.1.0";
+        let helper_id = "path+file:///ws/helpers/net#util-net@0.1.0";
+        let mut metadata = serde_json::json!({
+            "packages": [
+                pkg("app", "bin", serde_json::json!([
+                    dep("util_net", None, None, "lib"),
+                    dep("util-net", Some("testnet"), Some("dev"), "helpers/net"),
+                ])),
+                pkg("util-net", "helpers/net", serde_json::json!([])),
+                pkg("util_net", "lib", serde_json::json!([])),
+            ],
+            "workspace_members": [app_id, lib_id, helper_id],
+            "workspace_default_members": [app_id, lib_id, helper_id],
+            "resolve": {
+                "nodes": [
+                    {
+                        "id": app_id,
+                        "dependencies": [helper_id, lib_id],
+                        // The test helper sorts first, as cargo lists it.
+                        "deps": [
+                            { "name": "testnet", "pkg": helper_id,
+                              "dep_kinds": [{ "kind": "dev", "target": null }] },
+                            { "name": "util_net", "pkg": lib_id,
+                              "dep_kinds": [{ "kind": null, "target": null }] },
+                        ],
+                        "features": []
+                    },
+                    { "id": helper_id, "dependencies": [], "deps": [], "features": [] },
+                    { "id": lib_id, "dependencies": [], "deps": [], "features": [] },
+                ],
+                "root": app_id
+            },
+            "workspace_root": "/ws",
+            "target_directory": "/ws/target",
+            "version": 1,
+            "metadata": null
+        });
+        let cargo_lock = r#"
+version = 4
+
+[[package]]
+name = "app"
+version = "0.1.0"
+dependencies = ["util-net", "util_net"]
+
+[[package]]
+name = "util-net"
+version = "0.1.0"
+
+[[package]]
+name = "util_net"
+version = "0.1.0"
+"#;
+
+        let result = resolve_workspace(&metadata.to_string(), cargo_lock, &linux_x86_64()).unwrap();
+        let app = &result.crates[&result.workspace_members["app"]];
+
+        assert_eq!(app.dependencies.len(), 1);
+        assert_eq!(app.dependencies[0].name, "util_net");
+        assert_eq!(
+            result.crates[&app.dependencies[0].package_id].crate_name,
+            "util_net"
+        );
+        assert_eq!(app.dev_dependencies.len(), 1);
+        assert_eq!(app.dev_dependencies[0].name, "util-net");
+        assert_eq!(app.dev_dependencies[0].rename.as_deref(), Some("testnet"));
+        assert_eq!(
+            result.crates[&app.dev_dependencies[0].package_id].crate_name,
+            "util-net"
+        );
+
+        // Cargo lists no edge to a package that has no library. The other
+        // package's edge must not stand in for it.
+        let edges = &mut metadata["resolve"]["nodes"][0]["deps"];
+        edges.as_array_mut().unwrap().remove(0);
+        let result = resolve_workspace(&metadata.to_string(), cargo_lock, &linux_x86_64()).unwrap();
+        let app = &result.crates[&result.workspace_members["app"]];
+        assert_eq!(app.dependencies.len(), 1);
+        assert!(app.dev_dependencies.is_empty());
     }
 
     /// Helper: build a minimal Package with the given optional deps and feature map.
