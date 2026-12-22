@@ -391,7 +391,9 @@ lib.makeOverridable
           crateRoot=$(build-rust-crate locate)
           cd "$crateRoot"
           rm -rf target
-          find . -maxdepth 1 -type l \( -name rustc -o -name rustdoc \) -delete
+          for tool in rustc rustdoc; do
+            if [ -L $tool ]; then rm $tool; fi
+          done
           runHook preConfigure
           build-rust-crate configure
           source target/hook-env
