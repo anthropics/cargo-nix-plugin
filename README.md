@@ -104,22 +104,6 @@ Or use the helper:
 nix run .#generate-metadata -- > metadata.json
 ```
 
-### What the resolver refuses
-
-Cargo tells packages apart by name, version and source. Where we can't, we fail
-instead of building the wrong one:
-
-- The same name and version from two sources, for example a fork next to the
-  crates.io crate, or any `[replace]` section. Use `[patch]` instead.
-- In lockfile mode, a dependency that matches same-named packages from two
-  sources, or a git repository in which two `Cargo.toml` files match. Give them
-  different versions, or pass explicit metadata.
-- A `path` dependency outside the workspace. Supply its `src` and set
-  `allowExternalPathDeps = true`.
-
-We don't check that `Cargo.lock` fits the manifests. Run
-`cargo metadata --locked` if you need that.
-
 ### Pre-fetching the index cache
 
 If the machine doing the evaluation can't reach any index, run
