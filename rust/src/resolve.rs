@@ -127,9 +127,9 @@ pub enum SourceInfo {
         url: String,
         rev: String,
         /// Sub-directory within the git checkout that contains this crate's
-        /// `Cargo.toml`. `None` when the crate lives at the checkout root or
-        /// when the resolver couldn't determine it (cargo-metadata mode
-        /// leaves this unset; build-rust-crate falls back to scanning).
+        /// `Cargo.toml`, "." for the checkout's root. `None` when the resolver
+        /// couldn't determine it, and in lockfile mode for the root;
+        /// build-rust-crate falls back to scanning.
         #[serde(rename = "subPath", skip_serializing_if = "Option::is_none")]
         sub_path: Option<String>,
     },
@@ -274,7 +274,11 @@ pub fn resolve_workspace(
             .map(|n| n.features.iter().map(|f| f.to_string()).collect())
             .unwrap_or_default();
 
-        let source = resolve_source(pkg);
+        let mut source = resolve_source(pkg);
+        if let Some(SourceInfo::Git { rev, sub_path, .. }) = &mut source {
+            *sub_path = git_sub_path(pkg.manifest_path.as_std_path(), rev)
+                .map_err(|e| format!("{} {}: {e}", pkg.name, pkg.version))?;
+        }
         let sha256 = lockfile_hashes
             .get(&(pkg.name.to_string(), pkg.version.to_string()))
             .cloned();
@@ -409,6 +413,46 @@ pub fn resolve_workspace(
     })
 }
 
+/// Where in its repository a git package lies, from its manifest's path in
+/// cargo's own checkout, `<cargo home>/git/checkouts/<repo>-<hash>/<rev>/...`,
+/// where `<rev>` is the start of the locked revision, as git abbreviates it; "."
+/// for the repository's root. `None` if no part of the path has that form: then
+/// build-rust-crate looks for the package in the Nix checkout.
+///
+/// The first part of the path that has the form counts. What follows it is a
+/// repository's own, and its author could give directories there the same form.
+/// If that part is a checkout of another revision, a path dependency has led
+/// cargo out of the package's own repository, where Nix cannot follow. Only the
+/// revision is compared, by the digits that the path has.
+fn git_sub_path(manifest_path: &Path, rev: &str) -> Result<Option<String>, String> {
+    let parts: Option<Vec<&str>> = (manifest_path.parent().into_iter())
+        .flat_map(|dir| dir.components())
+        .map(|c| c.as_os_str().to_str())
+        .collect();
+    let Some(parts) = parts else { return Ok(None) };
+    let Some(checkout) = (parts.windows(4)).position(|w| {
+        // git abbreviates to four digits or more
+        let is_rev = w[3].len() >= 4 && w[3].bytes().all(|b| b.is_ascii_hexdigit());
+        w[0] == "git" && w[1] == "checkouts" && is_rev
+    }) else {
+        return Ok(None);
+    };
+    let short_rev = parts[checkout + 3];
+    if !rev.starts_with(short_rev) {
+        return Err(format!(
+            "cargo found this package's manifest at {}, which is not in a checkout of its locked \
+             revision, {rev}. Most likely a path dependency has led cargo out of the package's own \
+             repository, and Nix fetches that repository alone. Take the package from the \
+             repository that holds it.",
+            manifest_path.display()
+        ));
+    }
+    Ok(Some(match parts[checkout + 4..].join("/") {
+        sub if sub.is_empty() => ".".to_string(),
+        sub => sub,
+    }))
+}
+
 fn resolve_source(pkg: &Package) -> Option<SourceInfo> {
     match pkg.source.as_ref() {
         Some(source) if source.is_crates_io() => Some(SourceInfo::CratesIo),
@@ -422,9 +466,7 @@ fn resolve_source(pkg: &Package) -> Option<SourceInfo> {
                     Some(SourceInfo::Git {
                         url: clean_url.to_string(),
                         rev: rev.to_string(),
-                        // cargo-metadata gives us the manifest_path in the
-                        // *cargo* checkout, not a Nix store path; let
-                        // build-rust-crate scan for it instead.
+                        // The caller's to fill in, from the manifest's path.
                         sub_path: None,
                     })
                 } else {
@@ -1286,6 +1328,86 @@ mod tests {
             err.starts_with("app 0.1.0: the metadata resolves the dependency \"other\" to 2"),
             "{err}"
         );
+    }
+
+    /// Metadata mode says in which directory of its repository a git package
+    /// lies, so that the builder need not look for it by name.
+    #[test]
+    fn metadata_mode_gives_a_git_package_s_directory() {
+        let id = "git+https://git.example/repo#dep@1.0.0";
+        let metadata = serde_json::json!({
+            "packages": [{
+                "name": "dep", "version": "1.0.0", "id": id,
+                "source": "git+https://git.example/repo#0123abcd",
+                "dependencies": [], "targets": [], "features": {}, "edition": "2021",
+                "manifest_path":
+                    "/home/u/.cargo/git/checkouts/repo-0123456789abcdef/0123abc/crates/dep/Cargo.toml",
+            }],
+            "workspace_members": [],
+            "resolve": { "root": null, "nodes": [
+                { "id": id, "features": [], "dependencies": [], "deps": [] },
+            ]},
+            "target_directory": "/ws/target", "version": 1, "workspace_root": "/ws",
+        });
+        let result =
+            resolve_workspace(&metadata.to_string(), "package = []", &linux_x86_64()).unwrap();
+        assert_eq!(
+            result.crates["dep"].source,
+            Some(SourceInfo::Git {
+                url: "https://git.example/repo".into(),
+                rev: "0123abcd".into(),
+                sub_path: Some("crates/dep".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn git_sub_path_is_read_off_cargo_s_checkout() {
+        let sub = |p: &str| git_sub_path(Path::new(p), "89abcdef0123456789abcdef0123456789abcdef");
+        let found = |s: &str| Ok(Some(s.to_string()));
+        let checkout = "/home/u/.cargo/git/checkouts/repo-0123456789abcdef/89abcde";
+        assert_eq!(sub(&format!("{checkout}/Cargo.toml")), found("."));
+        assert_eq!(
+            sub(&format!("{checkout}/crates/foo/Cargo.toml")),
+            found("crates/foo")
+        );
+        // a `git` directory on the way there
+        assert_eq!(
+            sub(&format!("/srv/git/u{checkout}/foo/Cargo.toml")),
+            found("foo")
+        );
+        assert_eq!(
+            sub(&format!(
+                "/srv/git/checkouts/a/home{checkout}/foo/Cargo.toml"
+            )),
+            found("foo")
+        );
+        // directories of that form in the repository itself
+        assert_eq!(
+            sub(&format!(
+                "{checkout}/git/checkouts/x/89abcde/foo/Cargo.toml"
+            )),
+            found("git/checkouts/x/89abcde/foo")
+        );
+        // no checkout of cargo's: a vendored copy
+        assert_eq!(sub("/ws/vendor/foo/Cargo.toml"), Ok(None));
+        assert_eq!(
+            sub("/home/u/.cargo/git/checkouts/repo-0123/Cargo.toml"),
+            Ok(None)
+        );
+        // a checkout of another revision, also where that holds directories with
+        // the form and the right revision
+        let other = "/home/u/.cargo/git/checkouts/other-0123456789abcdef/0123abc";
+        for path in [
+            format!("{other}/foo/Cargo.toml"),
+            format!("{other}/git/checkouts/x/89abcde/foo/Cargo.toml"),
+        ] {
+            let err = sub(&path).unwrap_err();
+            assert!(
+                err.contains("is not in a checkout of its locked revision"),
+                "{err}"
+            );
+        }
     }
 
     #[test]
