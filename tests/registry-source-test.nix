@@ -79,6 +79,17 @@ pkgs.runCommand "cargo-nix-plugin-registry-source-test"
       done
     done
 
+    artifactId() {
+      nix-instantiate --eval ${dep} -A metadata --option plugin-files "${plugin}/lib/nix/plugins" \
+        --argstr source "$1" --argstr download ${download "1.0.0"}
+    }
+    a=$(artifactId sparse+https://a.example/)
+    b=$(artifactId sparse+https://b.example/)
+    if [ "$a" = "$b" ]; then
+      echo "FAIL: packages from two registries share an artifact id"
+      exit 1
+    fi
+
     refused() {
       if nix-instantiate ${dep} --option plugin-files "${plugin}/lib/nix/plugins" \
         --arg source "$1" --argstr download ${download "1.0.0"} 2> err || ! grep -q "$2" err; then

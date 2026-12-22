@@ -108,6 +108,7 @@ lib.makeOverridable
         "procMacro"
         "type"
         "sha256"
+        "sourceId"
         "workspace_member"
         "description"
         "homepage"
@@ -285,25 +286,21 @@ lib.makeOverridable
         libName = if crate ? libName then crate.libName else crate.crateName;
         libPath = lib.optionalString (crate ? libPath) crate.libPath;
 
+        # Names the crate's artifacts and symbols, so two packages must not
+        # share it. JSON keeps one field from running into the next.
         metadata =
           let
-            mkRustcFeatureArgs = lib.concatMapStringsSep " " (f: ''--cfg feature=\"${f}\"'');
-            depsMetadata = lib.foldl' (str: dep: str + dep.metadata) "" (
-              (map lib.getLib dependencies_) ++ (map lib.getLib buildDependencies_)
-            );
-            hashedMetadata = builtins.hashString "sha256" (
-              crateName
-              + "-"
-              + crateVersion
-              + "___"
-              + toString (mkRustcFeatureArgs crateFeatures)
-              + "___"
-              + depsMetadata
-              + "___"
-              + stdenv.hostPlatform.rust.rustcTarget
-            );
+            idsOf = map (dep: (lib.getLib dep).metadata);
+            identity = {
+              inherit crateName crateVersion crateFeatures;
+              source = crate.sourceId or null;
+              sha256 = crate.sha256 or null;
+              dependencies = idsOf dependencies_;
+              buildDependencies = idsOf buildDependencies_;
+              target = stdenv.hostPlatform.rust.rustcTarget;
+            };
           in
-          lib.substring 0 32 hashedMetadata;
+          lib.substring 0 32 (builtins.hashString "sha256" (builtins.toJSON identity));
 
         build = crate.build or "";
         # lib/default.nix omits this for git deps with no known sub-path; null
