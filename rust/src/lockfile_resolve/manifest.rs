@@ -101,11 +101,14 @@ impl WorkspaceMember {
     /// inherited version can be any: which workspace cargo takes it from depends
     /// on more than is looked at here.
     pub(super) fn may_be_at(&self, version: &str) -> bool {
-        let parse = |v: &str| semver::Version::parse(v.trim()).ok();
-        self.version_is_inherited
-            || self.version == version
-            || (parse(&self.version).is_some() && parse(&self.version) == parse(version))
+        self.version_is_inherited || same_version(&self.version, version)
     }
+}
+
+/// Whether a manifest's version is the locked one, as cargo reads it.
+fn same_version(in_manifest: &str, locked: &str) -> bool {
+    let parse = |v: &str| semver::Version::parse(v.trim()).ok();
+    in_manifest == locked || (parse(locked).is_some() && parse(in_manifest) == parse(locked))
 }
 
 #[derive(Debug, Clone)]
@@ -758,10 +761,22 @@ fn toml_str_array(value: Option<&toml::Value>) -> Vec<String> {
 /// We parse each member's manifest into the same `WorkspaceMember` shape
 /// the local-workspace path uses so dep resolution is shared.
 pub(super) struct GitCheckout {
-    /// name → parsed manifest. Only the fields `resolve_member_deps`
-    /// reads are meaningful; `manifest_dir` is the absolute path within
-    /// the checkout (used to derive `sub_path`).
-    members: HashMap<String, WorkspaceMember>,
+    root: PathBuf,
+    /// The root package and the root workspace's members. Only the fields
+    /// `resolve_member_deps` reads are meaningful; `manifest_dir` is the absolute
+    /// path within the checkout (used to derive `sub_path`).
+    members: Vec<WorkspaceMember>,
+    /// Every other manifest in the checkout that can be a package's.
+    others: Vec<OtherManifest>,
+}
+
+/// A manifest somewhere in a checkout, and what it says of its package as far
+/// as that is written out in it. `None`: it can be any.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct OtherManifest {
+    dir: PathBuf,
+    name: Option<String>,
+    version: Option<String>,
 }
 
 impl GitCheckout {
@@ -771,11 +786,16 @@ impl GitCheckout {
         let workspace_table = root_toml.get("workspace");
         let (workspace_deps, ws_pkg) = parse_workspace_tables(workspace_table, root);
 
-        let mut members = HashMap::new();
+        let mut members = Vec::new();
         let mut push = |toml: &toml::Value, dir: &Path| -> Result<(), String> {
             if let Some(pkg) = toml.get("package") {
-                let m = parse_member_manifest(toml, pkg, dir, &workspace_deps, &ws_pkg)?;
-                members.insert(m.name.clone(), m);
+                members.push(parse_member_manifest(
+                    toml,
+                    pkg,
+                    dir,
+                    &workspace_deps,
+                    &ws_pkg,
+                )?);
             }
             Ok(())
         };
@@ -801,11 +821,123 @@ impl GitCheckout {
             }
         }
 
-        Ok(Self { members })
+        // Cargo looks for a git dependency's package beyond what the workspace
+        // lists. Where it looks, in which order, and which manifests it rejects
+        // is not re-enacted here. Every manifest in every real directory counts,
+        // also where cargo may never look, unless it plainly cannot be a package's.
+        let real = |dir: &Path| dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        // `members` can list one directory more than once (".", "crates/*").
+        let mut member_dirs: HashSet<PathBuf> = HashSet::new();
+        members.retain(|m| member_dirs.insert(real(Path::new(&m.manifest_dir))));
+        // A root manifest with no package has been read, and need not be again.
+        if root_toml.get("project").is_none() {
+            member_dirs.insert(real(root));
+        }
+        let mut others = Vec::new();
+        let any = |dir: &Path| OtherManifest {
+            dir: dir.to_path_buf(),
+            name: None,
+            version: None,
+        };
+        // No link is followed, so each directory's real path is known without asking.
+        let real_root = real(root);
+        let mut dirs = vec![PathBuf::new()];
+        while let Some(from_root) = dirs.pop() {
+            let dir = normalize_path(&root.join(&from_root));
+            for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let Ok(kind) = entry.file_type() else {
+                    continue;
+                };
+                if kind.is_dir() {
+                    dirs.push(from_root.join(entry.file_name()));
+                }
+                if kind.is_dir()
+                    || entry.file_name() != "Cargo.toml"
+                    || member_dirs.contains(&real_root.join(&from_root))
+                {
+                    continue;
+                }
+                let text = match read_in_tree(root, &entry.path()) {
+                    Ok(text) => text,
+                    // Out of the checkout or to nowhere, a link may lead somewhere
+                    // else in cargo's own copy.
+                    Err(_) if kind.is_symlink() => {
+                        others.push(any(&dir));
+                        continue;
+                    }
+                    // What is not UTF-8 is no manifest for cargo either.
+                    Err(_) => continue,
+                };
+                match parse_toml::<toml::Value>(&text, "") {
+                    Ok(toml) => {
+                        // Cargo still reads the table's old name, [project].
+                        if let Some(pkg) = toml.get("package").or_else(|| toml.get("project")) {
+                            let str_at = |key| Some(pkg.get(key)?.as_str()?.to_string());
+                            others.push(OtherManifest {
+                                dir: dir.clone(),
+                                name: str_at("name"),
+                                version: match pkg.get("version") {
+                                    None => Some("0.0.0".to_string()),
+                                    Some(_) => str_at("version"),
+                                },
+                            });
+                        }
+                    }
+                    // Cargo takes some TOML that does not fit a `toml::Value`.
+                    Err(_) if toml::de::DeTable::parse(&text).is_ok() => others.push(any(&dir)),
+                    Err(_) => {}
+                }
+            }
+        }
+        others.sort();
+
+        Ok(Self {
+            root: root.to_path_buf(),
+            members,
+            others,
+        })
     }
 
-    pub(super) fn find(&self, name: &str) -> Option<&WorkspaceMember> {
-        self.members.get(name)
+    /// The member with that name and version, if no other manifest in the
+    /// checkout can be that package's. If one can, cargo may have taken it: that
+    /// is an error, not a guess. `source` is what to call the checkout's origin.
+    pub(super) fn find(
+        &self,
+        name: &str,
+        version: &str,
+        source: &str,
+    ) -> Result<&WorkspaceMember, String> {
+        let mut members = self
+            .members
+            .iter()
+            .filter(|m| m.name == name && m.may_be_at(version));
+        let found = members.next();
+        let other = members.next().map(|m| PathBuf::from(&m.manifest_dir));
+        let other = other.or_else(|| {
+            let can_be_it = |m: &&OtherManifest| {
+                m.name.as_ref().is_none_or(|n| n == name)
+                    && (m.version.as_ref()).is_none_or(|v| same_version(v, version))
+            };
+            self.others.iter().find(can_be_it).map(|m| m.dir.clone())
+        });
+        match (found, other) {
+            (Some(one), Some(other)) => Err(format!(
+                "git checkout {}: the manifests in {} and in {} could both be {name} \
+                 {version}. Where cargo looks in a repository is not worked out here, so any \
+                 other Cargo.toml counts. Remove or rename one of them in the repository, or pass \
+                 `metadata` (README, \"Explicit metadata\"), which records cargo's choice.",
+                self.root.display(),
+                one.manifest_dir,
+                other.display(),
+            )),
+            (Some(found), None) => Ok(found),
+            (None, _) => Err(format!(
+                "package {name} {version} not found in git checkout {} ({source}), at its root or \
+                 among the members of a workspace there. If cargo finds it elsewhere in the \
+                 repository, pass `metadata` (README, \"Explicit metadata\"), which records where.",
+                self.root.display(),
+            )),
+        }
     }
 }
 

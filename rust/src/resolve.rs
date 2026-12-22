@@ -128,8 +128,7 @@ pub enum SourceInfo {
         rev: String,
         /// Sub-directory within the git checkout that contains this crate's
         /// `Cargo.toml`, "." for the checkout's root. `None` when the resolver
-        /// couldn't determine it, and in lockfile mode for the root;
-        /// build-rust-crate falls back to scanning.
+        /// couldn't determine it; build-rust-crate falls back to scanning.
         #[serde(rename = "subPath", skip_serializing_if = "Option::is_none")]
         sub_path: Option<String>,
     },
