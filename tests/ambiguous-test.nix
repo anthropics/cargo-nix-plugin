@@ -165,5 +165,37 @@ pkgs.runCommand "cargo-nix-plugin-ambiguous-test"
       '"mac=forked 1.0.0 linux=forked 1.1.0"' \
       "{ metadata = $metadata; cargoLock = builtins.readFile $w/Cargo.lock; }" "$edges"
 
+    # --- a git dependency's directory
+    w=$PWD/git
+    package $w app 0.1.0 'dep = { git = "https://git.example/dep" }'
+    {
+      entry app 0.1.0 'dependencies = ["dep"]'
+      entry dep 1.0.0 'source = "git+https://git.example/dep#0123abcd"'
+    } | file $w/Cargo.lock
+    on() {
+      echo "{ manifestPath = \"$w/Cargo.toml\";" \
+        "gitSources.\"https://git.example/dep#0123abcd\" = \"$1\"; }"
+    }
+
+    c=$PWD/checkout-versions
+    printf '[workspace]\nmembers = ["crates/*"]\n' | file $c/Cargo.toml
+    package $c/crates/dep dep 1.0.0
+    package $c/crates/zz-next dep 2.0.0
+    gives "the locked version's directory, not another version's" \
+      '"crates/dep"' "$(on $c)" 'r.crates.dep.source.subPath'
+
+    c=$PWD/checkout-root
+    package $c dep 1.0.0
+    package $c/next dep 2.0.0
+    gives "a package at the checkout's root gets subPath \".\"" \
+      '"."' "$(on $c)" 'r.crates.dep.source.subPath'
+
+    c=$PWD/checkout-alike
+    printf '[workspace]\nmembers = ["crates/*"]\n' | file $c/Cargo.toml
+    package $c/crates/dep dep 1.0.0
+    package $c/old/dep dep 1.0.0
+    refuses "a second manifest with the locked name and version, though unlisted" \
+      "could both be dep 1.0.0" "$(on $c)"
+
     echo "PASS" > $out
   ''

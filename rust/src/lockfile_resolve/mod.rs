@@ -248,13 +248,7 @@ pub fn resolve_from_lockfile(
                         Entry::Occupied(e) => e.into_mut(),
                         Entry::Vacant(e) => e.insert(GitCheckout::scan(checkout_path)?),
                     };
-                    let member = checkout.find(&pkg.name).ok_or_else(|| {
-                        format!(
-                            "package {} not found in git checkout {} ({shown_key})",
-                            pkg.name,
-                            checkout_path.display()
-                        )
-                    })?;
+                    let member = checkout.find(&pkg.name, &pkg.version, &shown_key)?;
                     let (deps, build_deps, _) = resolve_member_deps(
                         member,
                         &pkg.dependencies,
@@ -269,7 +263,7 @@ pub fn resolve_from_lockfile(
                         .manifest_dir
                         .strip_prefix(&*checkout_path.to_string_lossy())
                         .map(|s| s.trim_start_matches('/'))
-                        .filter(|s| !s.is_empty())
+                        .map(|s| if s.is_empty() { "." } else { s })
                         .map(String::from);
                     source_info = Some(SourceInfo::Git {
                         url: url.clone(),
@@ -2115,5 +2109,188 @@ version = "0.1.0"
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// A git package is the root's or a member's manifest with the locked name and
+    /// version, and its directory is always given. Cargo looks beyond those, so
+    /// any other manifest in the repository that can be the package's is an error,
+    /// not a guess.
+    #[test]
+    fn a_git_package_is_found_by_name_and_version_or_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let dep = |version: &str| {
+            format!("[package]\nname = \"dep\"\nversion = {version}\nedition = \"2021\"\n")
+        };
+        write_crate(
+            &ws,
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [dependencies]\ndep = { git = \"https://git.example/dep\" }\n",
+        );
+        let cargo_lock =
+            "[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"dep\"]\n\
+                          [[package]]\nname = \"dep\"\nversion = \"1.0.0\"\n\
+                          source = \"git+https://git.example/dep#0123abcd\"\n";
+        // `files`: (directory, manifest) to add to the checkout `name`
+        let sub_path = |name: &str, files: &[(&str, &str)]| {
+            let checkout = tmp.path().join(name);
+            for (dir, manifest) in files {
+                write_crate(&checkout.join(dir), manifest);
+            }
+            resolve_from_lockfile(
+                &ws,
+                cargo_lock,
+                &ws,
+                "sparse+https://index.crates.io/",
+                &Default::default(),
+                &linux_target(),
+                &[],
+                false,
+                &HashMap::from([(
+                    "https://git.example/dep#0123abcd".to_string(),
+                    checkout.clone(),
+                )]),
+                false,
+            )
+            .map(|r| match &r.crates["dep"].source {
+                Some(SourceInfo::Git { sub_path, .. }) => sub_path.clone().unwrap(),
+                other => panic!("{other:?}"),
+            })
+            .map_err(|e| e.replace(&*checkout.to_string_lossy(), ""))
+        };
+        let members = "[workspace]\nmembers = [\"crates/*\"]\n\
+                       [workspace.package]\nversion = \"1.0.0\"\n";
+        let (v1, v2) = (dep("\"1.0.0\""), dep("\"2.0.0\""));
+        let inheriting = dep("{ workspace = true }");
+
+        // another version under the same name, before it and after it
+        let versions = [
+            ("", members),
+            ("crates/aa", v2.as_str()),
+            ("crates/dep", v1.as_str()),
+            ("crates/zz", v2.as_str()),
+        ];
+        assert_eq!(
+            sub_path("versions", &versions),
+            Ok("crates/dep".to_string())
+        );
+        // at the root: said too, so that the builder does not search for it
+        assert_eq!(sub_path("root", &[("", &v1)]), Ok(".".to_string()));
+        // one directory that is listed more than once is one directory
+        let listed_twice =
+            format!("[workspace]\nmembers = [\".\", \"sub\", \"./sub\", \"s*\"]\n{v1}");
+        assert_eq!(
+            sub_path("listed-twice", &[("", &listed_twice), ("sub", &v2)]),
+            Ok(".".to_string())
+        );
+        assert_eq!(
+            sub_path("inherited", &[("", members), ("crates/dep", &inheriting)]),
+            Ok("crates/dep".to_string())
+        );
+
+        // a member that is spelt with a dot; a link to its directory is not followed
+        std::fs::create_dir_all(tmp.path().join("spelt")).unwrap();
+        std::os::unix::fs::symlink("crates/dep", tmp.path().join("spelt/link")).unwrap();
+        assert_eq!(
+            sub_path(
+                "spelt",
+                &[
+                    ("", "[workspace]\nmembers = [\"./crates/dep\"]\n"),
+                    ("crates/dep", &v1)
+                ]
+            ),
+            Ok("./crates/dep".to_string())
+        );
+
+        // the root's own manifest is a link within the checkout, and has no package
+        std::fs::create_dir_all(tmp.path().join("linked-root/ws")).unwrap();
+        std::fs::write(tmp.path().join("linked-root/ws/real.toml"), members).unwrap();
+        std::os::unix::fs::symlink("ws/real.toml", tmp.path().join("linked-root/Cargo.toml"))
+            .unwrap();
+        assert_eq!(
+            sub_path("linked-root", &[("crates/dep", &v1)]),
+            Ok("crates/dep".to_string())
+        );
+
+        // manifests elsewhere that cannot be the package's
+        let checkout = tmp.path().join("unlike");
+        std::fs::create_dir_all(checkout.join("a-directory/Cargo.toml")).unwrap();
+        std::fs::create_dir_all(checkout.join("latin-1")).unwrap();
+        std::fs::write(checkout.join("latin-1/Cargo.toml"), b"# \xe9\n").unwrap();
+        assert_eq!(
+            sub_path(
+                "unlike",
+                &[
+                    ("", members),
+                    ("crates/dep", &v1),
+                    ("other-version", &v2),
+                    ("other-name", &v1.replace("dep", "other")),
+                    ("no-package", "[workspace]\n"),
+                    ("no-toml", "not = [toml"),
+                ]
+            ),
+            Ok("crates/dep".to_string())
+        );
+
+        // manifests elsewhere that can: unlisted or excluded, wherever they lie
+        for (name, dir, manifest) in [
+            ("unlisted", "vendor/dep", v1.clone()),
+            ("fixture", "crates/dep/tests/fixtures/dep", v1.clone()),
+            ("hidden", ".cache/dep", v1.clone()),
+            ("target", "target/package/dep-1.0.0", v1.clone()),
+            ("spaced", "vendor/dep", dep("\" 1.0.0 \"")),
+            ("inheriting", "vendor/dep", inheriting.clone()),
+            (
+                "project",
+                "vendor/dep",
+                v1.replace("[package]", "[project]"),
+            ),
+            // TOML for cargo, which does not convert what it does not use
+            (
+                "wide",
+                "vendor/dep",
+                format!("{v2}[unused]\nwide = 99999999999999999999\n"),
+            ),
+        ] {
+            let err = sub_path(
+                name,
+                &[("", members), ("crates/dep", &v1), (dir, &manifest)],
+            )
+            .unwrap_err();
+            let expected = format!(
+                "git checkout : the manifests in /crates/dep and in /{dir} could both be dep 1.0.0."
+            );
+            assert!(err.starts_with(&expected), "{name}: {err}");
+        }
+        // two members alike; the root and a copy below it
+        let err = sub_path(
+            "members",
+            &[("", members), ("crates/aa", &v1), ("crates/dep", &v1)],
+        )
+        .unwrap_err();
+        assert!(err.contains("could both be dep 1.0.0"), "{err}");
+        let err = sub_path("below-the-root", &[("", &v1), ("copy", &v1)]).unwrap_err();
+        assert!(err.contains("could both be dep 1.0.0"), "{err}");
+        // a root that calls its table [project], and a member
+        let project_root = format!("{members}{}", v1.replace("[package]", "[project]"));
+        let err =
+            sub_path("project-root", &[("", &project_root), ("crates/dep", &v1)]).unwrap_err();
+        assert!(err.contains("could both be dep 1.0.0"), "{err}");
+        // a manifest that is a link, wherever it leads
+        std::fs::create_dir_all(tmp.path().join("dangling/a")).unwrap();
+        std::os::unix::fs::symlink(
+            "../../elsewhere/Cargo.toml",
+            tmp.path().join("dangling/a/Cargo.toml"),
+        )
+        .unwrap();
+        let err = sub_path("dangling", &[("", &v1)]).unwrap_err();
+        assert!(err.contains("and in /a could both be dep 1.0.0"), "{err}");
+
+        // only outside the root's workspace: not found, as before
+        let err = sub_path("outside", &[("", members), ("vendor/dep", &v1)]).unwrap_err();
+        assert!(
+            err.starts_with("package dep 1.0.0 not found in git checkout"),
+            "{err}"
+        );
     }
 }
