@@ -6,7 +6,7 @@
 use cargo_metadata::camino;
 use cargo_metadata::{DependencyKind, Metadata, Package, PackageId, TargetKind};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{btree_map::Entry, BTreeMap, HashMap};
 use std::path::Path;
 
 use crate::cfg_eval::{matches_target, TargetDescription};
@@ -158,6 +158,29 @@ fn shorten_id(id: &PackageId, name_counts: &HashMap<String, usize>) -> String {
         }
     }
     repr.clone()
+}
+
+/// Add a package to the result under its id. Two packages with one id would
+/// mean that one is built in the other's place, so that is an error.
+pub(crate) fn insert_crate(
+    crates: &mut BTreeMap<String, CrateInfo>,
+    id: String,
+    info: CrateInfo,
+) -> Result<(), String> {
+    match crates.entry(id) {
+        Entry::Vacant(e) => {
+            e.insert(info);
+            Ok(())
+        }
+        Entry::Occupied(e) => Err(format!(
+            "two packages share the id \"{}\", so one would be built in the other's place: \
+             {} {} is listed more than once. Take both from one source, or give one of them \
+             another version.",
+            e.key(),
+            info.crate_name,
+            info.version
+        )),
+    }
 }
 
 /// Resolve a full cargo workspace.
@@ -333,7 +356,8 @@ pub fn resolve_workspace(
         let lib_name = lib_target.map(|t| normalize_name(&t.name));
         let build_script = build_target.map(|t| relative_src_path(&t.src_path, &pkg.manifest_path));
 
-        crates.insert(
+        insert_crate(
+            &mut crates,
             short_id,
             CrateInfo {
                 crate_name: pkg.name.to_string(),
@@ -366,7 +390,7 @@ pub fn resolve_workspace(
                 links: pkg.links.clone(),
                 authors: pkg.authors.clone(),
             },
-        );
+        )?;
     }
 
     Ok(WorkspaceResult {
@@ -994,6 +1018,42 @@ mod tests {
             "edition": "2021",
         }))
         .expect("failed to construct test Package")
+    }
+
+    /// One name and version from a private registry and from crates.io: one id
+    /// for both. The lockfile is not what gives it away here, as it lists neither.
+    #[test]
+    fn one_id_for_two_packages_is_refused() {
+        let leaf = |registry: &str| {
+            serde_json::json!({
+                "name": "leaf", "version": "1.0.0",
+                "id": format!("registry+{registry}#leaf@1.0.0"),
+                "source": format!("registry+{registry}"),
+                "dependencies": [], "targets": [], "features": {}, "edition": "2021",
+                "manifest_path": "/home/u/.cargo/registry/src/x/leaf-1.0.0/Cargo.toml",
+            })
+        };
+        let registries = [
+            "https://registry.example/index",
+            "https://github.com/rust-lang/crates.io-index",
+        ];
+        let metadata = serde_json::json!({
+            "packages": registries.map(leaf),
+            "workspace_members": [],
+            "resolve": { "root": null, "nodes": registries.map(|registry| serde_json::json!({
+                "id": format!("registry+{registry}#leaf@1.0.0"),
+                "features": [], "dependencies": [], "deps": [],
+            }))},
+            "target_directory": "/ws/target", "version": 1, "workspace_root": "/ws",
+        });
+        let err = resolve_workspace(&metadata.to_string(), "package = []", &linux_x86_64())
+            .map(|_| ())
+            .unwrap_err();
+        assert!(
+            err.starts_with("two packages share the id \"leaf 1.0.0\""),
+            "{err}"
+        );
+        assert!(!err.contains(".example"), "{err}");
     }
 
     #[test]
