@@ -373,8 +373,14 @@ lib.makeOverridable
         # writes target/hook-env with the CARGO_*/OUT_DIR snapshot. Sourcing
         # it here lets hooks observe the same env the old shell builder set;
         # genericBuild keeps cwd/exports across phases.
+        #
+        # The source must not bring a target/, which the builder treats as its
+        # own output, or a link named rustc or rustdoc, which can make that tool
+        # take its libraries and linker from the crate.
         configurePhase = ''
           cd "$(build-rust-crate locate)"
+          rm -rf target
+          find . -maxdepth 1 -type l \( -name rustc -o -name rustdoc \) -delete
           runHook preConfigure
           build-rust-crate configure
           source target/hook-env

@@ -269,6 +269,10 @@
           in
           acc // nixpkgs.lib.mapAttrs' (name: drv: nixpkgs.lib.nameValuePair "${name}-nix_${ver}" drv) tests
         ) { } (builtins.attrNames nixVersions)
+        // {
+          # Needs no plugin, so it isn't per-nix-version.
+          planted-files-test = pkgs.callPackage ./tests/planted-files-test.nix { };
+        }
       );
 
       lib = import ./lib;
