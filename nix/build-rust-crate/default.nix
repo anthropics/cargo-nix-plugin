@@ -302,7 +302,7 @@ lib.makeOverridable
               + stdenv.hostPlatform.rust.rustcTarget
             );
           in
-          lib.substring 0 10 hashedMetadata;
+          lib.substring 0 32 hashedMetadata;
 
         build = crate.build or "";
         # lib/default.nix omits this for git deps with no known sub-path; null
