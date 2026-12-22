@@ -92,13 +92,13 @@ fn check_declares(dir: &Path, crate_name: &str) -> Result<(), String> {
     let Ok(content) = fs::read_to_string(dir.join("Cargo.toml")) else {
         return Ok(());
     };
-    // What can't be parsed is reported when it is used.
+    // What can't be parsed, or has no table there, is reported when it is used.
     let Ok(doc) = toml::from_str::<toml::Value>(&content) else {
         return Ok(());
     };
     let pkg = doc.get("package").or_else(|| doc.get("project"));
     let name = pkg.and_then(|p| p.get("name")).and_then(|n| n.as_str());
-    if name == Some(crate_name) {
+    if name == Some(crate_name) || pkg.is_some_and(|p| !p.is_table()) {
         return Ok(());
     }
     Err(format!(
