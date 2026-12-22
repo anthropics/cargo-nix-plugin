@@ -217,10 +217,7 @@ pub fn run(config: &mut BuildConfig) -> Result<(), Box<dyn std::error::Error>> {
         for f in &config.crate_features {
             cmd.arg("--cfg").arg(format!("feature=\"{f}\""));
         }
-        cmd.args(super::rustc::dep_extern_args(
-            &config.build_dep_externs,
-            "target/buildDeps",
-        ));
+        cmd.args(super::rustc::dep_extern_args(&config.build_dep_externs));
         if let Ok(flags) = fs::read_to_string("target/link.build") {
             for f in flags.split_whitespace() {
                 cmd.arg(f);
@@ -1039,6 +1036,53 @@ fn find_workspace_name(cargo_toml: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two crates of a closure with one artifact name: the shared directory
+    /// holds the one that was linked last, and `--extern` still names the
+    /// dependency's own.
+    #[test]
+    fn extern_names_the_dependency_s_own_output() {
+        let tmp =
+            std::env::temp_dir().join(format!("build-rust-crate-libs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let out = |name: &str| {
+            let dir = tmp.join(name);
+            fs::create_dir_all(dir.join("lib")).unwrap();
+            fs::write(dir.join("lib/libt-0123456789.rlib"), name).unwrap();
+            let metadata = super::super::config::CrateMetadata {
+                lib_name: "t".into(),
+                crate_types: vec!["lib".into()],
+                artifacts: vec!["libt-0123456789.rlib".into()],
+                ..Default::default()
+            };
+            metadata.write(dir.to_str().unwrap()).unwrap();
+            dir.to_str().unwrap().to_string()
+        };
+        let (trusted, other) = (out("trusted"), out("other"));
+        let deps = tmp.join("deps");
+        fs::create_dir_all(&deps).unwrap();
+        symlink_libs(&trusted, deps.to_str().unwrap()).unwrap();
+        symlink_libs(&other, deps.to_str().unwrap()).unwrap();
+        assert_eq!(
+            fs::read_to_string(deps.join("libt-0123456789.rlib")).unwrap(),
+            "other"
+        );
+
+        let externs = super::super::rustc::dep_extern_args(&[super::super::config::DepExtern {
+            extern_name: "t".into(),
+            is_rename: false,
+            stdlib: false,
+            lib_out: trusted.clone(),
+        }]);
+        assert_eq!(
+            externs,
+            [
+                "--extern".to_string(),
+                format!("t={trusted}/lib/libt-0123456789.rlib")
+            ]
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
 
     #[test]
     fn version_components_strip_build_metadata() {
