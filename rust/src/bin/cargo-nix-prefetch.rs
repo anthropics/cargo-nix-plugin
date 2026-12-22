@@ -150,7 +150,7 @@ fn main() -> ExitCode {
     }
 
     match registry::prefetch_index(&cargo_home, &jobs) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(_) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e}");
             ExitCode::FAILURE
