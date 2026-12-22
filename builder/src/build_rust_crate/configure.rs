@@ -70,10 +70,10 @@ pub fn locate(config: &BuildConfig) -> Result<(), Box<dyn std::error::Error>> {
         Some(m) => PathBuf::from(m),
         None => {
             echo_colored(&format!(
-                "Searching for matching Cargo.toml ({})",
-                config.crate_name
+                "Searching for matching Cargo.toml ({} {})",
+                config.crate_name, config.crate_version
             ));
-            find_matching_cargo_toml(&config.crate_name)?.into()
+            find_matching_cargo_toml(Path::new("."), &config.crate_name, &config.crate_version)?
         }
     };
     println!("{}", fs::canonicalize(dir)?.display());
@@ -683,27 +683,76 @@ fn write_flags(path: &str, flags: &[String]) -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
-fn find_matching_cargo_toml(crate_name: &str) -> Result<String, Box<dyn std::error::Error>> {
-    for entry in walk_files(Path::new("."))? {
-        if entry.file_name() != Some(std::ffi::OsStr::new("Cargo.toml")) {
-            continue;
-        }
-        let Ok(content) = fs::read_to_string(&entry) else {
-            continue;
+/// The one directory reached from `root` whose manifest could be that of the
+/// package `crate_name` at `crate_version`. For a registry crate that is `root`.
+/// Several are an error, since nothing in the sources says which is meant.
+fn find_matching_cargo_toml(
+    root: &Path,
+    crate_name: &str,
+    crate_version: &str,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    // Whether the manifest could be the package's, and if so, whether it says so.
+    let could_be_the_package = |manifest: &Path| -> Option<bool> {
+        // What cannot be understood here, and cargo may understand, could be any
+        // package's: a link to nowhere, which may lead somewhere in cargo's copy,
+        // and TOML that does not fit a `toml::Value`. It is never taken, but
+        // beside a manifest that fits it is a second candidate.
+        let Ok(content) = fs::read_to_string(manifest) else {
+            return manifest.is_symlink().then_some(false);
         };
         let Ok(doc) = toml::from_str::<toml::Value>(&content) else {
-            continue;
+            return (toml::de::DeTable::parse(&content).is_ok()).then_some(false);
         };
-        let Some(name_val) = doc.get("package").and_then(|p| p.get("name")) else {
-            continue;
+        // Cargo still reads the table's old name, [project].
+        let pkg = doc.get("package").or_else(|| doc.get("project"))?;
+        let name_fits = match pkg.get("name") {
+            Some(name) if name.is_table() => {
+                find_workspace_name(manifest).as_deref() == Some(crate_name)
+            }
+            name => name.and_then(|n| n.as_str()) == Some(crate_name),
         };
-        if name_val.as_str() == Some(crate_name)
-            || (name_val.is_table() && find_workspace_name(&entry).as_deref() == Some(crate_name))
-        {
-            return Ok(entry.parent().unwrap().to_string_lossy().into_owned());
-        }
+        let version_fits = match pkg.get("version") {
+            // Which workspace cargo takes it from depends on more than is looked
+            // at here, so it can be any version.
+            Some(version) if is_ws_inherit(version) => true,
+            Some(version) => version.as_str().map(str::trim) == Some(crate_version),
+            None => crate_version == "0.0.0",
+        };
+        (name_fits && version_fits).then_some(true)
+    };
+
+    let mut found: Vec<(PathBuf, bool)> = walk_files(root)?
+        .into_iter()
+        .filter(|entry| entry.file_name() == Some(std::ffi::OsStr::new("Cargo.toml")))
+        // The walk follows links, which can lead out of `root`, so one directory
+        // can turn up under several names.
+        .filter_map(|entry| {
+            let says_so = could_be_the_package(&entry)?;
+            Some((fs::canonicalize(entry.parent()?).ok()?, says_so))
+        })
+        .collect();
+    found.sort();
+    found.dedup();
+    match found.as_slice() {
+        none if !none.iter().any(|(_, says_so)| *says_so) => Err(format!(
+            "No Cargo.toml in the source declares {crate_name} at version {crate_version}. If the \
+             source holds it at another version (a `src` or `version` override?), set \
+             `workspace_member` to the package's directory, relative to the source's root."
+        )
+        .into()),
+        [_] => Ok(found.remove(0).0),
+        several => Err(format!(
+            "{} directories hold a Cargo.toml that could be {crate_name} {crate_version}: {}. Set \
+             `workspace_member` to the one that is meant, relative to the source's root.",
+            several.len(),
+            several
+                .iter()
+                .map(|(d, _)| d.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+        .into()),
     }
-    Err(format!("No matching Cargo.toml found for {crate_name}").into())
 }
 
 fn walk_files(dir: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
@@ -1081,6 +1130,96 @@ mod tests {
                 format!("t={trusted}/lib/libt-0123456789.rlib")
             ]
         );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn the_scan_takes_the_only_match_by_name_and_version() {
+        let tmp =
+            std::env::temp_dir().join(format!("build-rust-crate-scan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let tmp = fs::canonicalize(&tmp).unwrap();
+        let write = |dir: &str, manifest: &str| {
+            fs::create_dir_all(tmp.join(dir)).unwrap();
+            fs::write(tmp.join(dir).join("Cargo.toml"), manifest).unwrap();
+        };
+        let package = |name: &str, version: &str| {
+            format!("[package]\nname = \"{name}\"\nversion = {version}\n")
+        };
+        let find = |version: &str| {
+            find_matching_cargo_toml(&tmp, "dep", version)
+                .map(|d| d.strip_prefix(&tmp).unwrap().display().to_string())
+                .map_err(|e| e.to_string().replace(&tmp.display().to_string(), ""))
+        };
+
+        write("", "[workspace]\nmembers = [\"a\"]\n");
+        write("a", &package("dep", "\"1.0.0\""));
+        write("b/c", &package("dep", "\" 2.0.0 \""));
+        write("e", &package("other", "\"1.0.0\""));
+        assert_eq!(find("1.0.0"), Ok("a".to_string()));
+        assert_eq!(find("2.0.0"), Ok("b/c".to_string()));
+        let err = find("4.0.0").unwrap_err();
+        assert!(
+            err.starts_with("No Cargo.toml in the source declares dep at version 4.0.0."),
+            "{err}"
+        );
+        // no version is 0.0.0; [project] is [package]'s old name
+        write("f", "[package]\nname = \"dep\"\n");
+        assert_eq!(find("0.0.0"), Ok("f".to_string()));
+        write(
+            "g",
+            &package("dep", "\"5.0.0\"").replace("[package]", "[project]"),
+        );
+        assert_eq!(find("5.0.0"), Ok("g".to_string()));
+
+        // one directory under two names is one directory
+        symlink("a", tmp.join("link-to-a")).unwrap();
+        assert_eq!(find("1.0.0"), Ok("a".to_string()));
+
+        write("z", &package("dep", "\"1.0.0\""));
+        let err = find("1.0.0").unwrap_err();
+        assert!(
+            err.starts_with("2 directories hold a Cargo.toml that could be dep 1.0.0: /a, /z."),
+            "{err}"
+        );
+
+        // the root itself, alone and beside a copy below it
+        write("", &package("dep", "\"7.0.0\""));
+        assert_eq!(find("7.0.0"), Ok(String::new()));
+        write("below", &package("dep", "\"7.0.0\""));
+        let err = find("7.0.0").unwrap_err();
+        assert!(
+            err.starts_with("2 directories hold a Cargo.toml that could be dep 7.0.0: , /below."),
+            "{err}"
+        );
+
+        // what is no TOML cannot be the package's; what only cargo may understand can
+        write("no-toml", "not = [toml");
+        assert_eq!(find("5.0.0"), Ok("g".to_string()));
+        write("wide", "[unused]\nwide = 99999999999999999999\n");
+        let err = find("5.0.0").unwrap_err();
+        assert!(err.contains("dep 5.0.0: /g, /wide."), "{err}");
+        // by itself it is not taken
+        assert!(find("4.0.0").unwrap_err().starts_with("No Cargo.toml"));
+        fs::remove_dir_all(tmp.join("wide")).unwrap();
+        fs::create_dir_all(tmp.join("dangling")).unwrap();
+        symlink("../nowhere/Cargo.toml", tmp.join("dangling/Cargo.toml")).unwrap();
+        let err = find("5.0.0").unwrap_err();
+        assert!(err.contains("dep 5.0.0: /dangling, /g."), "{err}");
+        fs::remove_dir_all(tmp.join("dangling")).unwrap();
+
+        // an inherited version can be any
+        write("inheriting", &package("dep", "{ workspace = true }"));
+        assert_eq!(find("8.0.0"), Ok("inheriting".to_string()));
+        let err = find("2.0.0").unwrap_err();
+        assert!(
+            err.starts_with(
+                "2 directories hold a Cargo.toml that could be dep 2.0.0: /b/c, /inheriting."
+            ),
+            "{err}"
+        );
+
         let _ = fs::remove_dir_all(&tmp);
     }
 
