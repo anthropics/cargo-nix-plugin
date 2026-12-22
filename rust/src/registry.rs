@@ -18,6 +18,14 @@ use tame_index::{IndexKrate, IndexVersion, KrateName};
 /// `CARGO_NIX_DEBUG` set? Cached so hot paths pay an atomic load, not an
 /// env lookup. `pub(crate)` only because [`debug_log!`] expands to a
 /// `$crate::registry::` path so it keeps compiling if reused elsewhere.
+/// `$CARGO_HOME`, or else `~/.cargo`.
+pub fn ambient_cargo_home() -> std::path::PathBuf {
+    std::env::var_os("CARGO_HOME").map_or_else(
+        || Path::new(&std::env::var_os("HOME").unwrap_or_default()).join(".cargo"),
+        Into::into,
+    )
+}
+
 pub(crate) fn debug_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("CARGO_NIX_DEBUG").is_some())
@@ -196,7 +204,7 @@ fn lookup_crate_inner(
     // write goes through `write_cache_atomic`, so the worst a concurrent
     // fetcher sees is "still absent" and does its own fetch. The package
     // lock is reserved for herd-collapse in the bulk prefetch path.
-    fetch_one(shared_agent(), &sparse_index, url, name)?
+    fetch_one(shared_agent(), cargo_home, &sparse_index, url, name)?
         .ok_or_else(|| format!("crate '{name}' not found in remote index '{url}'"))
 }
 
@@ -360,12 +368,21 @@ fn index_for_url(cargo_home: &Path, url: &str) -> Result<std::sync::Arc<SparseIn
         cargo_version: Some(tame_index::Version::new(1, 85, 0)),
     };
 
-    // tame-index doesn't create the index cache dir itself.
+    // tame-index doesn't create the index cache dir itself. It is made with
+    // create_dir_confined, so never through a symbolic link below the cargo
+    // home; a directory that would need one is left unmade, and
+    // write_cache_atomic then skips each entry (reported once per process).
     let (cache_dir, _url) = mk_location()
         .into_parts()
         .map_err(|e| format!("failed to compute index path for '{url}': {e}"))?;
-    std::fs::create_dir_all(cache_dir.as_std_path())
-        .map_err(|e| format!("failed to create index cache dir: {e}"))?;
+    match create_dir_confined(cargo_home, cache_dir.as_std_path()) {
+        // ErrorKind::Other is the helper's own refusal (the standard library
+        // never gives an error of that kind); any other mkdir error still fails
+        Err(e) if e.kind() != std::io::ErrorKind::Other => {
+            return Err(format!("failed to create index cache dir: {e}"));
+        }
+        _ => {}
+    }
 
     let idx = Arc::new(
         SparseIndex::new(mk_location())
@@ -401,12 +418,18 @@ enum FetchError {
 /// than 429, malformed input) abort immediately.
 fn fetch_one(
     agent: &ureq::Agent,
+    cargo_home: &Path,
     sparse_index: &SparseIndex,
     url: &str,
     name: &str,
 ) -> Result<Option<IndexKrate>, String> {
-    retry_with_backoff(name, || do_fetch_one(agent, sparse_index, url, name))
+    retry_with_backoff(name, || {
+        do_fetch_one(agent, cargo_home, sparse_index, url, name)
+    })
 }
+
+/// Index entries by `(index URL, crate name)`.
+pub type Prefetched = HashMap<(String, String), IndexKrate>;
 
 /// Single fetch attempt — no retry. The callee of [`fetch_one`].
 ///
@@ -417,6 +440,7 @@ fn fetch_one(
 /// invalid crate name, request-build errors).
 fn do_fetch_one(
     agent: &ureq::Agent,
+    cargo_home: &Path,
     sparse_index: &SparseIndex,
     url: &str,
     name: &str,
@@ -491,9 +515,19 @@ fn do_fetch_one(
     // `parse_remote_response(…, write_cache_entry = true, …)` — see
     // [`write_cache_atomic`] / [`write_cache_bytes`] for why both matter.
     // A write failure is unfortunate but not fatal: we already have the
-    // parsed krate.
-    if let Err(e) = write_cache_atomic(sparse_index, krate_name, &body, &revision) {
-        eprintln!("cargo-nix: warning: failed to cache index entry for '{name}': {e}");
+    // parsed krate. A write that create_dir_confined refused is reported
+    // once per process, since a cargo home whose `registry` is a symlink
+    // refuses every entry; any other failure is reported for each entry.
+    if let Err(e) = write_cache_atomic(cargo_home, sparse_index, krate_name, &body, &revision) {
+        if e.kind() != std::io::ErrorKind::Other {
+            eprintln!("cargo-nix: warning: failed to cache index entry for '{name}': {e}");
+        } else if !CONFINED_WRITE_REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!(
+                "cargo-nix: warning: registry index entries are not being cached: {e}. \
+                 Resolving still works, but these entries are fetched again on every run. \
+                 This warning is shown once per process."
+            );
+        }
     }
 
     Ok(Some(krate))
@@ -520,6 +554,7 @@ pub struct PrefetchJob {
 /// (NFS, read-only fallback) or when reached via [`lookup_crate`]'s
 /// single-crate fallback.
 fn write_cache_atomic(
+    cargo_home: &Path,
     sparse_index: &SparseIndex,
     name: KrateName<'_>,
     body: &[u8],
@@ -527,15 +562,20 @@ fn write_cache_atomic(
 ) -> Result<(), std::io::Error> {
     let cache_path = sparse_index.cache().cache_path(name);
     let cache_path: &Path = cache_path.as_ref();
-    let dir = cache_path
-        .parent()
-        .ok_or_else(|| std::io::Error::other("cache path has no parent"))?;
-    std::fs::create_dir_all(dir)?;
+    let (Some(dir), Some(file_name)) = (cache_path.parent(), cache_path.file_name()) else {
+        return Err(std::io::Error::other("cache path has no parent"));
+    };
+    // Write in the directory as create_dir_confined resolved it, so the
+    // tempfile and the rename below pass through no symbolic link below the
+    // cargo home either; a link at the file's own name is itself replaced by
+    // the rename.
+    let dir = create_dir_confined(cargo_home, dir)?;
+    let cache_path = dir.join(file_name);
 
     // Same-directory tempfile so `persist` is a rename on the same
     // filesystem. NamedTempFile cleans itself up on drop if we bail out
     // before persisting, so no `.tmp` debris on error.
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
     write_cache_bytes(tmp.as_file_mut(), body, revision)?;
     // NamedTempFile defaults to mode 0600; cargo's own writer leaves
     // these umask-default. Match that so a shared CARGO_HOME stays
@@ -552,6 +592,93 @@ fn write_cache_atomic(
     Ok(())
 }
 
+/// Set once [`do_fetch_one`] has reported a cache write that
+/// [`create_dir_confined`] refused, so the refusal is printed once per process.
+static CONFINED_WRITE_REPORTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// `create_dir_all(dir)` for a `dir` under `cargo_home` that never passes
+/// through a symbolic link below the cargo home: the home itself is created
+/// and canonicalised (so `CARGO_HOME` may be a link), then each component of
+/// `dir` below it must be a plain directory, and a missing one is made.
+/// A component that is a symbolic link or not a directory is refused, as is a
+/// `dir` that is not under `cargo_home` or has a `..` below it: the error has
+/// kind `ErrorKind::Other` and names the path. Any other I/O error is returned
+/// unchanged. Returns `dir` as resolved under the canonical home, for the caller
+/// to write in. A cargo home supplied by the evaluated expression can ship links;
+/// the index cache must not be written where they point. Links in the user's own
+/// cargo home are the user's, and are followed. The checks go by path,
+/// so they hold while nothing else changes the tree during the call.
+fn create_dir_confined(
+    cargo_home: &Path,
+    dir: &Path,
+) -> Result<std::path::PathBuf, std::io::Error> {
+    let refuse = |msg: String| std::io::Error::other(msg);
+    let rel = dir.strip_prefix(cargo_home).map_err(|_| {
+        refuse(format!(
+            "{} is not under the cargo home {}",
+            dir.display(),
+            cargo_home.display()
+        ))
+    })?;
+    if cargo_home == ambient_cargo_home() {
+        std::fs::create_dir_all(dir)?;
+        return dir.canonicalize();
+    }
+    // an empty home means the working directory: `dir` is then relative to it
+    let home = if cargo_home.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        cargo_home
+    };
+    std::fs::create_dir_all(home)?;
+    let home = home.canonicalize()?;
+    let mut real = home.clone();
+    for component in rel.components() {
+        match component {
+            std::path::Component::Normal(c) => real.push(c),
+            std::path::Component::CurDir => continue,
+            _ => {
+                return Err(refuse(format!(
+                    "{} steps outside the cargo home",
+                    dir.display()
+                )));
+            }
+        }
+        let judge = |meta: std::fs::Metadata| -> Result<(), std::io::Error> {
+            if meta.file_type().is_symlink() {
+                Err(refuse(format!(
+                    "{} is a symbolic link, and below the cargo home {} the cache is written only through plain directories (replace the link with a directory, or use another cargo home, to have the entries cached)",
+                    real.display(),
+                    home.display()
+                )))
+            } else if !meta.is_dir() {
+                Err(refuse(format!(
+                    "{} is not a directory (remove it, or use another cargo home, to have the entries cached)",
+                    real.display()
+                )))
+            } else {
+                Ok(())
+            }
+        };
+        match std::fs::symlink_metadata(&real) {
+            Ok(meta) => judge(meta)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::create_dir(&real) {
+                    Ok(()) => {}
+                    // made since the look (another fetch thread): judge what is there
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        judge(std::fs::symlink_metadata(&real)?)?
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(real)
+}
+
 /// Serialize a sparse-index response body into cargo's `.cache` v3 format
 /// (`cargo::sources::registry::index::SummariesCache`): cache version
 /// byte, LE index-format u32, NUL-terminated revision, then `(semver NUL
@@ -564,8 +691,11 @@ fn write_cache_atomic(
 /// "this dep is on crates.io, not this alt-registry". Our resolver takes
 /// sources from Cargo.lock and doesn't care, but a later `cargo build` on
 /// the same `CARGO_HOME` does — and online won't recover (etag matches →
-/// 304). Lines that don't parse are skipped; the body as a whole was
-/// already validated by `IndexKrate::from_slice` before we get here.
+/// 304). Lines that don't parse, or whose `vers` holds a control character
+/// (tame-index keeps `vers` as a plain string, and a newline or NUL in it
+/// would start a line or a frame of the registry's choosing in the file), are
+/// skipped; the body as a whole was already validated by
+/// `IndexKrate::from_slice` before we get here.
 fn write_cache_bytes<W: std::io::Write>(
     writer: &mut W,
     body: &[u8],
@@ -587,6 +717,9 @@ fn write_cache_bytes<W: std::io::Write>(
         let Ok(iv) = serde_json::from_slice::<IndexVersion>(line) else {
             continue;
         };
+        if iv.version.bytes().any(|b| b.is_ascii_control()) {
+            continue;
+        }
         write!(w, "{}", iv.version)?;
         w.write_all(&[0])?;
         w.write_all(line)?;
@@ -611,13 +744,43 @@ fn write_cache_bytes<W: std::io::Write>(
 /// atomic-rename writes carry correctness on their own — only herd
 /// collapse is lost.
 fn acquire_package_lock(cargo_home: &Path) -> FileLock {
+    // tame-index opens the lock file with O_CREAT, which would follow a
+    // symlink and create a file wherever it points (a cargo home supplied by
+    // the evaluated expression can contain one), and when it can neither create
+    // the file nor find it (a read-only cargo home that has none) its open calls
+    // itself again until the stack overflows: take no lock in either case.
+    let lock_path = cargo_home.join(".package-cache");
+    // the probe below needs the home to exist (tame-index makes it only after
+    // its own open fails); a failure here shows up as the probe's error
+    let _ = std::fs::create_dir_all(cargo_home);
+    let unusable = if lock_path.is_symlink() {
+        Some("it is a symlink".to_string())
+    } else if lock_path.is_file() {
+        None
+    } else {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .err()
+            .map(|e| format!("it cannot be created: {e}"))
+    };
+    if let Some(why) = unusable {
+        eprintln!(
+            "cargo-nix: warning: not taking the package lock {} ({why}); evaluations running at the same time may fetch the same index entries more than once",
+            lock_path.display()
+        );
+        return FileLock::unlocked();
+    }
     let root = tame_index::PathBuf::from(cargo_home.to_string_lossy().as_ref());
     LockOptions::cargo_package_lock(Some(root))
         .and_then(|o| {
             o.exclusive(true).lock(|_path| {
                 eprintln!(
                     "cargo-nix: waiting for cargo package lock at {}",
-                    cargo_home.join(".package-cache").display()
+                    lock_path.display()
                 );
                 None
             })
@@ -625,7 +788,7 @@ fn acquire_package_lock(cargo_home: &Path) -> FileLock {
         .unwrap_or_else(|e| {
             eprintln!(
                 "cargo-nix: warning: failed to acquire cargo package lock \
-                 ({e}); continuing without cross-process serialization"
+                 ({e}); evaluations running at the same time may fetch the same index entries more than once"
             );
             FileLock::unlocked()
         })
@@ -820,7 +983,10 @@ fn jitter_ms(max_ms: u64) -> u64 {
 /// with proper context), but a 100% failure rate almost always means
 /// the index is unreachable, and letting that degrade silently produces
 /// derivations whose hashes diverge from a connected build (#20).
-pub fn prefetch_index(cargo_home: &Path, jobs: &[PrefetchJob]) -> Result<(), String> {
+///
+/// Returns the fetched entries by `(url, name)`, so that one that could
+/// not be cached is not fetched again.
+pub fn prefetch_index(cargo_home: &Path, jobs: &[PrefetchJob]) -> Result<Prefetched, String> {
     use std::sync::Mutex;
 
     // Dedup on (url, name): two locked versions of one crate share an
@@ -852,7 +1018,7 @@ pub fn prefetch_index(cargo_home: &Path, jobs: &[PrefetchJob]) -> Result<(), Str
     //    cache writes are atomic renames: a racing read sees either
     //    "absent" or "complete", never torn.
     if filter_pending().is_empty() {
-        return Ok(());
+        return Ok(Prefetched::new());
     }
 
     // 2. Acquire exclusive (blocking). With N nix-eval-jobs workers on a
@@ -863,7 +1029,7 @@ pub fn prefetch_index(cargo_home: &Path, jobs: &[PrefetchJob]) -> Result<(), Str
     //    populated some or all of what we need.
     let pending = filter_pending();
     if pending.is_empty() {
-        return Ok(());
+        return Ok(Prefetched::new());
     }
 
     // Force-create all SparseIndex objects (and their cache dirs) on the
@@ -879,6 +1045,7 @@ pub fn prefetch_index(cargo_home: &Path, jobs: &[PrefetchJob]) -> Result<(), Str
     let agent = shared_agent();
     let ok_count = std::sync::atomic::AtomicUsize::new(0);
     let last_err: Mutex<Option<String>> = Mutex::new(None);
+    let fetched = Mutex::new(Prefetched::new());
 
     std::thread::scope(|s| {
         for _ in 0..PREFETCH_WORKERS.min(total) {
@@ -886,13 +1053,21 @@ pub fn prefetch_index(cargo_home: &Path, jobs: &[PrefetchJob]) -> Result<(), Str
                 let Some((url, name)) = queue.lock().unwrap().next() else {
                     return;
                 };
-                let Ok(idx) = index_for_url(cargo_home, &url) else {
-                    *last_err.lock().unwrap() = Some(format!("failed to open index for '{url}'"));
-                    continue;
+                let idx = match index_for_url(cargo_home, &url) {
+                    Ok(idx) => idx,
+                    Err(e) => {
+                        *last_err.lock().unwrap() =
+                            Some(format!("failed to open index for '{url}': {e}"));
+                        continue;
+                    }
                 };
-                match fetch_one(agent, &idx, &url, &name) {
-                    Ok(_) => {
+                match fetch_one(agent, cargo_home, &idx, &url, &name) {
+                    Ok(krate) => {
                         ok_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if let Some(krate) = krate {
+                            let key = (url, name);
+                            fetched.lock().unwrap().insert(key, krate);
+                        }
                     }
                     Err(e) => {
                         *last_err.lock().unwrap() = Some(e);
@@ -920,7 +1095,7 @@ pub fn prefetch_index(cargo_home: &Path, jobs: &[PrefetchJob]) -> Result<(), Str
              Last error: {detail}"
         ));
     }
-    Ok(())
+    Ok(fetched.into_inner().unwrap())
 }
 
 /// Is this `(crate, version)` already in the local tame-index cache?
@@ -980,6 +1155,98 @@ pub fn features_for_version(version: &IndexVersion) -> HashMap<String, Vec<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_dirs_are_confined_to_the_cargo_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let cache = home.join("registry/index/x/.cache");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        // plain directories are made, and the directory is returned as resolved
+        let made = create_dir_confined(&home, &cache.join("ab/cd")).unwrap();
+        assert!(cache.join("ab/cd").is_dir());
+        assert_eq!(made, cache.join("ab/cd").canonicalize().unwrap());
+        // a link below the home is refused wherever it points (out of the home, into it, or at
+        // nothing), at the link and below it, and nothing is made at its target
+        std::os::unix::fs::symlink(&outside, cache.join("xy")).unwrap();
+        std::os::unix::fs::symlink(cache.join("ab"), cache.join("in")).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("absent"), cache.join("da")).unwrap();
+        for dir in ["xy", "xy/zw", "in/ef", "da/ng"] {
+            let e = create_dir_confined(&home, &cache.join(dir)).unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::Other, "{dir}: {e}");
+            assert!(e.to_string().contains("is a symbolic link"), "{dir}: {e}");
+        }
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+        assert!(!cache.join("ab/ef").exists() && !tmp.path().join("absent").exists());
+        // so is a file where a directory should be
+        std::fs::write(cache.join("fi"), b"").unwrap();
+        let e = create_dir_confined(&home, &cache.join("fi/le")).unwrap_err();
+        assert!(e.to_string().contains("is not a directory"), "{e}");
+        // a cargo home that does not exist yet is made
+        let fresh = tmp.path().join("new");
+        create_dir_confined(&fresh, &fresh.join("registry/index/y")).unwrap();
+        assert!(fresh.join("registry/index/y").is_dir());
+        // a cargo home that is itself a symbolic link is followed: the directory is made where
+        // the link points
+        let homelink = tmp.path().join("homelink");
+        std::os::unix::fs::symlink(&home, &homelink).unwrap();
+        let made = create_dir_confined(&homelink, &homelink.join("registry/index/x/.cache/gh/ij"))
+            .unwrap();
+        assert_eq!(made, cache.join("gh/ij").canonicalize().unwrap());
+    }
+
+    #[test]
+    fn package_lock_is_skipped_where_it_cannot_be_made() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("ro");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // recursed until the stack overflowed (tame-index 0.26.1) for a non-root caller
+        drop(acquire_package_lock(&home));
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // a cargo home that does not exist yet gets made and locked as before
+        drop(acquire_package_lock(&tmp.path().join("fresh")));
+        assert!(tmp.path().join("fresh/.package-cache").is_file());
+        let linked = tmp.path().join("lh");
+        std::fs::create_dir(&linked).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("target"), linked.join(".package-cache"))
+            .unwrap();
+        drop(acquire_package_lock(&linked));
+        assert!(!tmp.path().join("target").exists());
+    }
+
+    #[test]
+    fn cache_file_holds_no_control_characters_in_a_version() {
+        let entry = |vers: &str| {
+            format!(
+                r#"{{"name":"k","vers":{vers},"deps":[],"cksum":"{}","features":{{}},"yanked":false}}"#,
+                "0".repeat(64)
+            )
+        };
+        let body = [
+            entry(r#""1.0.0\nchosen line\n""#),
+            entry(r#""1.0.2\u0000frame""#),
+            entry(r#""1.0.1""#),
+            entry(r#""1.0""#),
+        ]
+        .join("\n");
+        let mut out = Vec::new();
+        write_cache_bytes(&mut out, body.as_bytes(), "etag: x").unwrap();
+        let text = String::from_utf8_lossy(&out);
+        assert!(
+            !out.contains(&b'\n') && !text.contains("chosen line") && !text.contains("frame"),
+            "{text:?}"
+        );
+        // kept: a valid version, and a string that is not valid semver (only control
+        // characters are filtered)
+        assert!(
+            text.contains("1.0.1\u{0}") && text.contains("\u{0}1.0\u{0}"),
+            "{text:?}"
+        );
+    }
 
     fn cargo_home() -> std::path::PathBuf {
         std::path::PathBuf::from(std::env::var("CARGO_HOME").unwrap_or_else(|_| {
@@ -1179,6 +1446,7 @@ mod tests {
         let url = CRATES_IO_SPARSE_URL;
         let idx = index_for_url(&tmp, url).expect("create index");
         write_cache_atomic(
+            &tmp,
             &idx,
             KrateName::crates_io("serde").unwrap(),
             br#"{"name":"serde","vers":"0.1.0","deps":[],"features":{},"cksum":"0000000000000000000000000000000000000000000000000000000000000000","yanked":false}"#,

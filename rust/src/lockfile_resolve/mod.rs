@@ -95,7 +95,7 @@ pub fn resolve_from_lockfile(
             })
         })
         .collect();
-    registry::prefetch_index(cargo_home, &prefetch_jobs)?;
+    let prefetched = registry::prefetch_index(cargo_home, &prefetch_jobs)?;
 
     // Per-checkout cache of parsed git workspace manifests, so N crates from
     // one git repo (gitoxide: 36) don't re-walk/re-parse N times.
@@ -160,14 +160,20 @@ pub fn resolve_from_lockfile(
             let index_version = index_url
                 .as_deref()
                 .map(|url| {
-                    registry::lookup_version(cargo_home, url, &pkg.name, &pkg.version).map_err(
-                        |e| {
+                    prefetched
+                        .get(&(url.to_owned(), pkg.name.clone()))
+                        .and_then(|krate| registry::find_version(krate, &pkg.version))
+                        .cloned()
+                        .map_or_else(
+                            || registry::lookup_version(cargo_home, url, &pkg.name, &pkg.version),
+                            Ok,
+                        )
+                        .map_err(|e| {
                             format!(
                                 "failed to look up {} {} in index '{}': {e}",
                                 pkg.name, pkg.version, url
                             )
-                        },
-                    )
+                        })
                 })
                 .transpose()?;
 

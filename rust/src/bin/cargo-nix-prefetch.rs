@@ -82,14 +82,7 @@ fn main() -> ExitCode {
     // The user's ambient CARGO_HOME — where cargo's own config.toml
     // lives. Always consulted for mirror discovery, regardless of where
     // the cache is written.
-    let ambient_cargo_home = std::env::var_os("CARGO_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .unwrap_or_default()
-                .join(".cargo")
-        });
+    let ambient_cargo_home = registry::ambient_cargo_home();
 
     // Where to write the cache. --output takes precedence; otherwise
     // --cargo-home; otherwise the ambient $CARGO_HOME. Decoupled from
@@ -125,23 +118,7 @@ fn main() -> ExitCode {
     );
 
     if check_only {
-        let missing: Vec<_> = jobs
-            .iter()
-            .filter(|j| !registry::is_cached(&cargo_home, &j.url, &j.name, &j.version))
-            .collect();
-        if missing.is_empty() {
-            eprintln!("cargo-nix-prefetch: all {} crates cached", jobs.len());
-            return ExitCode::SUCCESS;
-        }
-        eprintln!(
-            "cargo-nix-prefetch: {} of {} crates missing from cache:",
-            missing.len(),
-            jobs.len()
-        );
-        for j in &missing {
-            eprintln!("  {} {}", j.name, j.version);
-        }
-        return ExitCode::FAILURE;
+        return report_missing(&cargo_home, &jobs);
     }
 
     if let Err(e) = std::fs::create_dir_all(&cargo_home) {
@@ -149,13 +126,32 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    match registry::prefetch_index(&cargo_home, &jobs) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("error: {e}");
-            ExitCode::FAILURE
-        }
+    if let Err(e) = registry::prefetch_index(&cargo_home, &jobs) {
+        eprintln!("error: {e}");
+        return ExitCode::FAILURE;
     }
+    report_missing(&cargo_home, &jobs)
+}
+
+/// Succeeds if every job's entry is in the cache.
+fn report_missing(cargo_home: &Path, jobs: &[registry::PrefetchJob]) -> ExitCode {
+    let missing: Vec<_> = jobs
+        .iter()
+        .filter(|j| !registry::is_cached(cargo_home, &j.url, &j.name, &j.version))
+        .collect();
+    if missing.is_empty() {
+        eprintln!("cargo-nix-prefetch: all {} crates cached", jobs.len());
+        return ExitCode::SUCCESS;
+    }
+    eprintln!(
+        "cargo-nix-prefetch: {} of {} crates missing from cache:",
+        missing.len(),
+        jobs.len()
+    );
+    for j in &missing {
+        eprintln!("  {} {}", j.name, j.version);
+    }
+    ExitCode::FAILURE
 }
 
 /// Map every registry package in Cargo.lock to a `(index_url, name)`
