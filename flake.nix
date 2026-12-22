@@ -121,6 +121,11 @@
             pluginSrc = ./.;
           };
 
+          registry-source-test = pkgs.callPackage ./tests/registry-source-test.nix {
+            inherit plugin nix;
+            pluginSrc = ./.;
+          };
+
         }
         # `nix build --store local?root=…` needs the bind-mount-based
         # chroot store, which only exists on Linux.

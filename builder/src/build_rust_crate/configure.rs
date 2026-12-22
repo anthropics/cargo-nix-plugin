@@ -67,8 +67,12 @@ impl BuildScriptOutputs {
 /// starts in the crate root.
 pub fn locate(config: &BuildConfig) -> Result<(), Box<dyn std::error::Error>> {
     let dir = match &config.workspace_member {
-        Some(m) => PathBuf::from(m),
-        None => {
+        Some(m) if Path::new(m).exists() => {
+            check_declares(Path::new(m), &config.crate_name)?;
+            PathBuf::from(m)
+        }
+        // also if a `src` override is laid out differently
+        _ => {
             echo_colored(&format!(
                 "Searching for matching Cargo.toml ({} {})",
                 config.crate_name, config.crate_version
@@ -78,6 +82,28 @@ pub fn locate(config: &BuildConfig) -> Result<(), Box<dyn std::error::Error>> {
     };
     println!("{}", fs::canonicalize(dir)?.display());
     Ok(())
+}
+
+/// An error if `dir` has a manifest that is not `crate_name`'s, as when a `src`
+/// override holds the crate in a sub-directory.
+fn check_declares(dir: &Path, crate_name: &str) -> Result<(), String> {
+    let Ok(content) = fs::read_to_string(dir.join("Cargo.toml")) else {
+        return Ok(());
+    };
+    // What can't be parsed is reported when it is used.
+    let Ok(doc) = toml::from_str::<toml::Value>(&content) else {
+        return Ok(());
+    };
+    let pkg = doc.get("package").or_else(|| doc.get("project"));
+    let name = pkg.and_then(|p| p.get("name")).and_then(|n| n.as_str());
+    if name == Some(crate_name) {
+        return Ok(());
+    }
+    Err(format!(
+        "{} does not declare {crate_name}. Set `workspace_member` to the directory that does, \
+         relative to the source's root.",
+        dir.join("Cargo.toml").display()
+    ))
 }
 
 pub fn run(config: &mut BuildConfig) -> Result<(), Box<dyn std::error::Error>> {
@@ -1159,6 +1185,8 @@ mod tests {
         write("e", &package("other", "\"1.0.0\""));
         assert_eq!(find("1.0.0"), Ok("a".to_string()));
         assert_eq!(find("2.0.0"), Ok("b/c".to_string()));
+        assert!(check_declares(&tmp.join("a"), "dep").is_ok());
+        assert!(check_declares(&tmp, "dep").is_err());
         let err = find("4.0.0").unwrap_err();
         assert!(
             err.starts_with("No Cargo.toml in the source declares dep at version 4.0.0."),

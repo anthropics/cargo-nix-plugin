@@ -1,0 +1,82 @@
+# Copyright 2026 Anthropic, PBC
+# SPDX-License-Identifier: Apache-2.0
+
+# A registry crate is built from the top of its download, whatever manifests
+# lie below it. A `src` override stands in for the download.
+{
+  pkgs,
+  plugin,
+  pluginSrc,
+  nix,
+}:
+
+let
+  download =
+    topVersion:
+    pkgs.runCommand "dep-download" { } ''
+      mkdir -p $out/src $out/nested/src
+      manifest='[package]\nname = "dep"\nversion = "%s"\n'
+      printf "$manifest" ${topVersion} > $out/Cargo.toml
+      printf "$manifest" 1.0.0 > $out/nested/Cargo.toml
+      echo 'pub fn built_from_the_top() {}' > $out/src/lib.rs
+      echo 'pub fn built_from_nested() {}' > $out/nested/src/lib.rs
+    '';
+
+  dep = pkgs.writeText "dep.nix" ''
+    { source, download }:
+    let
+      id = source + "#dep@1.0.0";
+    in
+    (import ${pluginSrc}/lib {
+      pkgs = import ${pkgs.path} { system = "${pkgs.stdenv.hostPlatform.system}"; };
+      crateOverrides.dep = _: { src = builtins.storePath download; };
+      cargoLock = "package = []";
+      metadata = builtins.toJSON {
+        packages = [
+          {
+            inherit id source;
+            name = "dep";
+            version = "1.0.0";
+            dependencies = [ ];
+            targets = [ ];
+            features = { };
+            manifest_path = "/dep/Cargo.toml";
+          }
+        ];
+        resolve.nodes = [
+          {
+            inherit id;
+            dependencies = [ ];
+          }
+        ];
+        workspace_members = [ ];
+        workspace_root = "/ws";
+        target_directory = "/ws/target";
+        version = 1;
+      };
+    }).builtCrates.crates.dep.lib
+  '';
+in
+pkgs.runCommand "cargo-nix-plugin-registry-source-test"
+  {
+    nativeBuildInputs = [ nix ];
+    requiredSystemFeatures = [ "recursive-nix" ];
+  }
+  ''
+    export HOME=$(mktemp -d)
+
+    for source in registry+https://github.com/rust-lang/crates.io-index sparse+https://example.com/; do
+      # Only the nested manifest has the locked version; then both have it.
+      for download in ${download "1.0.1"} ${download "1.0.0"}; do
+        built=$(nix-build ${dep} --no-out-link \
+          --option plugin-files "${plugin}/lib/nix/plugins" \
+          --argstr source "$source" --argstr download "$download")
+        grep -q built_from_the_top "$built"/lib/*.rlib || {
+          echo "FAIL: $download from $source was not built from its top"
+          exit 1
+        }
+      done
+    done
+
+    echo "PASS: registry crates are built from the top of their download" > $out
+  ''
