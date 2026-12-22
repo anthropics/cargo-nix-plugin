@@ -564,6 +564,9 @@ let
         inherit (crateInfo) crateName version;
         sha256 = crateInfo.sha256 or "";
         inherit (crateSrc) src;
+        # Part of the artifact id. Not a local path, which moves with the checkout:
+        # cargo allows only one local package of a name and version.
+        sourceId = builtins.toJSON (removeAttrs (lib.defaultTo { } (crateInfo.source or null)) [ "path" ]);
         authors = crateInfo.authors or [ ];
         inherit
           dependencies

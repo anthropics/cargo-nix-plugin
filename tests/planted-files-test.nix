@@ -105,14 +105,13 @@ let
     };
 
   artifactId =
-    version:
-    (pkgs.pkgsCross.aarch64-multiplatform.callPackage ../nix/build-rust-crate { buildRustCrateBin = null; } {
-      crateName = "twin";
-      inherit version;
+    crateName: version:
+    (pkgs.callPackage ../nix/build-rust-crate { buildRustCrateBin = null; } {
+      inherit crateName version;
     }).metadata;
 in
-# For this target, the first ten digits are the same.
-assert artifactId "1.0.811323" != artifactId "1.0.869762";
+assert builtins.stringLength (artifactId "twin" "1.0.0") == 32;
+assert artifactId "twin-x" "1.0.0" != artifactId "twin" "x-1.0.0";
 pkgs.runCommand "cargo-nix-plugin-planted-files-test" {
   crates = lib.mapCartesianProduct build {
     name = lib.attrNames planted;
