@@ -159,7 +159,10 @@ pub unsafe extern "C" fn resolve_cargo_workspace(
         }
     };
 
-    match validate_and_resolve(&input) {
+    // A panic that left this function would abort the evaluator.
+    let resolved = std::panic::catch_unwind(|| validate_and_resolve(&input))
+        .unwrap_or_else(|_| Err("the resolver panicked; see the message above".to_string()));
+    match resolved {
         Ok(result) => {
             let json = serde_json::to_string(&result).unwrap();
             let cstr = CString::new(json).unwrap();

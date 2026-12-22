@@ -677,7 +677,14 @@ fn resolve_index_deps(
         // (http-body-0-4 → http-body@^0.4, http-body-1-0 → http-body@^1).
         // Name-only matching returns the first of the two lockfile
         // entries for both, collapsing them to one version.
-        let req = index_dep.version_requirement();
+        //
+        // Not `version_requirement()`, which panics on a malformed one.
+        let req = semver::VersionReq::parse(&index_dep.req).map_err(|e| {
+            format!(
+                "dependency \"{}\": the index's requirement {:?} is not valid semver: {e}",
+                index_dep.name, index_dep.req
+            )
+        })?;
         let resolved = find_lock_dep_by_name_and_req(pkg_name, &req, lock_dep_refs, lock_packages)
             .map_err(|e| format!("dependency \"{}\": {e}", index_dep.name))?;
         let Some(resolved) = resolved else {
