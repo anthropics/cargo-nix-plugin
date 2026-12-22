@@ -80,22 +80,224 @@ pub fn resolve_crates_io_index(
             );
             CRATES_IO_SPARSE_URL.to_string()
         }
-        SourceReplacement::None => CRATES_IO_SPARSE_URL.to_string(),
+        // (`Broken` does not occur: crates-io's chain reports it as `None`)
+        SourceReplacement::None | SourceReplacement::Broken(_) => CRATES_IO_SPARSE_URL.to_string(),
     }
 }
 
+/// How cargo's configuration replaces the registries other than crates.io.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct RegistryReplacements {
+    /// A registry's own index, as its `[source]` table spells it, and the
+    /// normalized index URL to read instead.
+    pub followed: Vec<(String, String)>,
+    /// A registry's own index, likewise, and a warning that says why its
+    /// replacement is ignored.
+    pub ignored: Vec<(String, String)>,
+}
+
+impl RegistryReplacements {
+    /// Sorts `tables` into what can be followed and what cannot.
+    /// `crates_io_index` is read for a chain that ends at crates.io.
+    fn new(tables: Vec<crate::cargo_config::ReplacedRegistry>, crates_io_index: &str) -> Self {
+        use crate::cargo_config::slashless;
+        use crate::cargo_config::SourceReplacement;
+
+        let secret_target = "it leads to an index URL with an @ in it, so it may hold a user \
+                             name or password (credentials go in .netrc)";
+        let mut replacements = Self::default();
+        for table in &tables {
+            let same = |other: &str| slashless(other) == slashless(&table.index);
+            let mut instead = "reading the index that Cargo.lock names";
+            let why = match &table.with {
+                _ if same(CRATES_IO_SPARSE_URL) || same(&CRATES_IO_GIT["registry+".len()..]) => {
+                    instead = "reading crates.io's index as if the table were absent";
+                    "its registry is crates.io's index, which only [source.crates-io] may replace"
+                        .to_string()
+                }
+                // Neither URL is followed, so that no error or note prints a password.
+                _ if may_hold_userinfo(&table.index) => {
+                    "its registry URL has an @ in it, so it may hold a user name or password \
+                     (credentials go in .netrc)"
+                        .to_string()
+                }
+                SourceReplacement::Registry(url) if may_hold_userinfo(url) => {
+                    secret_target.to_string()
+                }
+                SourceReplacement::None if may_hold_userinfo(crates_io_index) => {
+                    secret_target.to_string()
+                }
+                SourceReplacement::Registry(url)
+                    if !url.starts_with("sparse+http://")
+                        && !url.starts_with("sparse+https://") =>
+                {
+                    "it leads to an index that is not sparse+http(s)".to_string()
+                }
+                SourceReplacement::Registry(url) => {
+                    let pair = (table.index.clone(), normalize_index_url(url));
+                    replacements.followed.push(pair);
+                    continue;
+                }
+                SourceReplacement::None => {
+                    let pair = (table.index.clone(), crates_io_index.to_string());
+                    replacements.followed.push(pair);
+                    continue;
+                }
+                SourceReplacement::Unsupported { kind } => {
+                    format!("it leads to a {kind} source, which cannot serve sparse-index metadata")
+                }
+                SourceReplacement::Broken(chain) if chain.table == table.name => {
+                    format!("it {}", chain.problem)
+                }
+                SourceReplacement::Broken(chain) => {
+                    format!("[source.{}] {}", shown(&chain.table), chain.problem)
+                }
+            };
+            let warning = format!(
+                "ignoring the replacement of [source.{}] in cargo's configuration: {why}; {instead}",
+                shown(&table.name)
+            );
+            replacements.ignored.push((table.index.clone(), warning));
+        }
+        replacements
+    }
+
+    /// The index to read in place of the Cargo.lock `source`'s own, if any.
+    fn index_for(&self, source: &str) -> Option<&str> {
+        let (_, instead) = self
+            .followed
+            .iter()
+            .find(|(own, _)| same_registry(own, source))?;
+        Some(instead)
+    }
+
+    /// Prints the warning of each ignored replacement whose registry is among
+    /// the Cargo.lock `sources`.
+    pub fn warn_ignored<'a>(&self, sources: impl Iterator<Item = &'a str> + Clone) {
+        for (own, warning) in &self.ignored {
+            if sources.clone().any(|source| same_registry(own, source)) {
+                eprintln!("cargo-nix: warning: {warning}");
+            }
+        }
+    }
+
+    /// Text for an error about a package from the Cargo.lock `source`: which
+    /// index stands in for it. Empty if none does.
+    pub fn note_for(&self, source: Option<&str>) -> String {
+        match source {
+            Some(own) if self.index_for(own).is_some() => {
+                format!(" (read in place of '{own}', by replace-with in cargo's configuration)")
+            }
+            _ => String::new(),
+        }
+    }
+
+    /// Refuses an index entry read in place of the Cargo.lock `source`'s own
+    /// whose checksum, `served`, is not `locked`, the lockfile's for that package,
+    /// or when the lockfile gives none. `cargo --locked` refuses both from any
+    /// index; here an entry of the registry's own index is not checked.
+    pub fn check_checksum(
+        &self,
+        source: Option<&str>,
+        served: &str,
+        locked: Option<&str>,
+    ) -> Result<(), String> {
+        let note = self.note_for(source);
+        match locked.filter(|c| !c.is_empty() && *c != "<none>") {
+            _ if note.is_empty() => Ok(()),
+            Some(locked) if served.eq_ignore_ascii_case(locked) => Ok(()),
+            Some(locked) => Err(format!(
+                "that index{note} has the checksum {served}, but Cargo.lock has {locked}: point \
+                 the replace-with at an index that serves that registry's crates, or remove it"
+            )),
+            None => Err(format!(
+                "that index{note} has the checksum {served}, but Cargo.lock has none: regenerate \
+                 Cargo.lock so that it has one, or remove the replace-with"
+            )),
+        }
+    }
+
+    /// `error`, an error not tied to one package, with a note appended for each
+    /// replacement's index URL that it mentions. crates.io's index is passed
+    /// over: an error that mentions it is most likely about crates.io.
+    pub fn note_in(&self, mut error: String, crates_io_index: &str) -> String {
+        for (own, instead) in &self.followed {
+            if instead != crates_io_index && error.contains(instead.as_str()) {
+                error += &format!(
+                    "; note: '{instead}' is read in place of '{own}', \
+                     by replace-with in cargo's configuration"
+                );
+            }
+        }
+        error
+    }
+}
+
+/// [`RegistryReplacements`] from the config files that
+/// [`resolve_crates_io_index`] discovers, merged as cargo merges them.
+pub fn resolve_registry_replacements(
+    workspace_root: &Path,
+    cargo_home: &Path,
+    crates_io_index: &str,
+) -> RegistryReplacements {
+    let env = |k: &str| std::env::var(k).ok();
+    let tables =
+        crate::cargo_config::discover_registry_replacements(workspace_root, cargo_home, &env);
+    let replacements = RegistryReplacements::new(tables, crates_io_index);
+    for (own, instead) in &replacements.followed {
+        debug_log!("cargo-nix: using replacement from cargo's configuration for {own}: {instead}");
+    }
+    replacements
+}
+
+const CRATES_IO_GIT: &str = "registry+https://github.com/rust-lang/crates.io-index";
+
 /// Map a Cargo.lock `source` string to the sparse index URL it should be
-/// fetched from, redirecting crates.io through `crates_io_index`.
+/// fetched from, redirecting crates.io through `crates_io_index` and any
+/// other registry through `replaced`.
 ///
 /// Returns `None` for non-registry sources (path/git) where no index
 /// lookup is needed. Shared by the lockfile resolver and the prefetch
 /// CLI so both classify sources identically.
-pub fn source_to_index_url(source: Option<&str>, crates_io_index: &str) -> Option<String> {
-    const CRATES_IO_GIT: &str = "registry+https://github.com/rust-lang/crates.io-index";
+pub fn source_to_index_url(
+    source: Option<&str>,
+    crates_io_index: &str,
+    replaced: &RegistryReplacements,
+) -> Option<String> {
     match source? {
         CRATES_IO_GIT | CRATES_IO_SPARSE_URL => Some(crates_io_index.to_string()),
-        s if s.starts_with("sparse+") || s.starts_with("registry+") => Some(normalize_index_url(s)),
+        s if s.starts_with("sparse+") || s.starts_with("registry+") => Some(
+            replaced
+                .index_for(s)
+                .map_or_else(|| normalize_index_url(s), str::to_owned),
+        ),
         _ => None,
+    }
+}
+
+/// Do a `[source]` table's `registry` and a Cargo.lock `source` name one
+/// registry? Both must be sparse, or both git indexes (`registry+` in the
+/// lockfile, bare in the table), with one URL as written, but for a trailing
+/// slash. For a git index cargo also equates some other spellings; not here.
+fn same_registry(table_registry: &str, lock_source: &str) -> bool {
+    use crate::cargo_config::slashless;
+    let lock_url = lock_source.strip_prefix("registry+").unwrap_or(lock_source);
+    slashless(table_registry) == slashless(lock_url)
+}
+
+/// Might `url` hold a user name or password? Any `@` counts, wherever it stands: a password
+/// can itself hold a `/`, `?` or `#`, so a value's parts cannot be told apart safely.
+fn may_hold_userinfo(url: &str) -> bool {
+    url.contains('@')
+}
+
+/// A `[source]` table's name as a warning prints it. A name can be a URL with a
+/// user name or password before an `@`, so a name with an `@` is not quoted.
+fn shown(name: &str) -> &str {
+    if name.contains('@') {
+        "<name hidden: it has an @, so it may hold a password>"
+    } else {
+        name
     }
 }
 
@@ -1099,8 +1301,8 @@ pub fn prefetch_index(cargo_home: &Path, jobs: &[PrefetchJob]) -> Result<Prefetc
             .unwrap_or_else(|| "unknown error".to_string());
         return Err(format!(
             "all {total} registry index fetches failed — is the index reachable? \
-             Set CARGO_REGISTRIES_CRATES_IO_INDEX or configure \
-             [source.crates-io] replace-with in .cargo/config.toml to point at a mirror. \
+             A [source] table's replace-with in cargo's configuration can point a registry at \
+             a mirror, as can CARGO_REGISTRIES_CRATES_IO_INDEX for crates.io. \
              Last error: {detail}"
         ));
     }
@@ -1318,45 +1520,297 @@ mod tests {
     }
 
     #[test]
+    fn test_source_to_index_url_follows_replacements() {
+        let crates_io = "sparse+https://crates-io-mirror.example/index/";
+        let mirror = "sparse+http://127.0.0.1:8080/index/";
+        let replaced = RegistryReplacements {
+            followed: [
+                "sparse+https://registry.example/index",
+                "https://git-index.example/index",
+            ]
+            .map(|own| (own.to_owned(), mirror.to_owned()))
+            .to_vec(),
+            ignored: Vec::new(),
+        };
+        for (source, expected) in [
+            ("sparse+https://registry.example/index/", mirror),
+            ("registry+https://git-index.example/index", mirror),
+            // cargo counts these as other registries, so nothing replaces them
+            (
+                "registry+https://registry.example/index",
+                "sparse+https://registry.example/index/",
+            ),
+            (
+                "sparse+https://Registry.Example:443/index/",
+                "sparse+https://Registry.Example:443/index/",
+            ),
+            (
+                "sparse+https://registry.example/other/",
+                "sparse+https://registry.example/other/",
+            ),
+            (CRATES_IO_SPARSE_URL, crates_io),
+            (CRATES_IO_GIT, crates_io),
+        ] {
+            assert_eq!(
+                source_to_index_url(Some(source), crates_io, &replaced).as_deref(),
+                Some(expected),
+                "{source}"
+            );
+        }
+        assert_eq!(
+            source_to_index_url(Some("git+https://git.example/x#abc"), crates_io, &replaced),
+            None
+        );
+    }
+
+    #[test]
+    fn test_registry_replacements_follow_only_what_leads_to_an_index() {
+        use crate::cargo_config::registry_replacements;
+
+        let config = r#"
+[source.a]
+registry = "sparse+https://a.example/index/"
+replace-with = "mirror"
+[registries.mirror]
+index = "sparse+https://mirror.example/index"
+[source.b]
+registry = "sparse+https://b.example/index/"
+replace-with = "crates-io"
+[source.c]
+registry = "sparse+https://c.example/index/"
+replace-with = "vendored"
+[source.vendored]
+directory = "vendor"
+[source.d]
+registry = "sparse+https://d.example/index/"
+replace-with = "secret"
+[registries.secret]
+index = "sparse+https://user:password@mirror.example/index/"
+[source.e]
+registry = "sparse+https://e.example/index/"
+replace-with = "https://user:password@mirror.example/index/"
+[source.f]
+registry = "sparse+https://f.example/index/"
+replace-with = "e"
+[source.g1]
+registry = "sparse+https://g.example/index/"
+replace-with = "mirror"
+[source.g2]
+registry = "sparse+https://g.example/index"
+replace-with = "crates-io"
+[source.h]
+registry = "sparse+https://index.crates.io/"
+replace-with = "mirror"
+[source.i]
+registry = "sparse+https://user:password@i.example/index/"
+replace-with = "mirror"
+[source."https://user:password@j.example/index/"]
+registry = "sparse+https://j.example/index/"
+replace-with = "nowhere"
+[source.k]
+registry = "sparse+https://k.example/index/"
+replace-with = "https://user:password@j.example/index/"
+[source.l]
+registry = "sparse+https://l.example/index/"
+replace-with = "git-index"
+[registries.git-index]
+index = "https://git.example/index"
+"#;
+        let crates_io = "sparse+https://crates-io-mirror.example/index/";
+        let tables = registry_replacements(&toml::from_str(config).unwrap(), &|_| None);
+        let replaced = RegistryReplacements::new(tables, crates_io);
+        let pair = |own: &str, instead: &str| (own.to_owned(), instead.to_owned());
+        assert_eq!(
+            replaced.followed,
+            [
+                pair(
+                    "sparse+https://a.example/index/",
+                    "sparse+https://mirror.example/index/"
+                ),
+                pair("sparse+https://b.example/index/", crates_io),
+            ]
+        );
+        let why: Vec<_> = replaced
+            .ignored
+            .iter()
+            .map(|(_, warning)| {
+                let why = warning
+                    .strip_prefix("ignoring the replacement of ")
+                    .unwrap();
+                why.strip_suffix("; reading the index that Cargo.lock names")
+                    .or(why.strip_suffix("; reading crates.io's index as if the table were absent"))
+                    .unwrap()
+            })
+            .collect();
+        // no URL from a key is quoted (d's, e's and i's hold a password), nor is the
+        // name of the j.example table, which holds one
+        assert_eq!(
+            why,
+            [
+                "[source.c] in cargo's configuration: it leads to a directory source, which cannot serve sparse-index metadata",
+                "[source.d] in cargo's configuration: it leads to an index URL with an @ in it, so it may hold a user name or password (credentials go in .netrc)",
+                "[source.e] in cargo's configuration: it has a replace-with that names no [source] table and no [registries] index",
+                "[source.f] in cargo's configuration: [source.e] has a replace-with that names no [source] table and no [registries] index",
+                "[source.g1] in cargo's configuration: [source.g2] names the same registry, which cargo refuses",
+                "[source.g2] in cargo's configuration: [source.g1] names the same registry, which cargo refuses",
+                "[source.h] in cargo's configuration: its registry is crates.io's index, which only [source.crates-io] may replace",
+                "[source.<name hidden: it has an @, so it may hold a password>] in cargo's configuration: it has a replace-with that names no [source] table and no [registries] index",
+                "[source.i] in cargo's configuration: its registry URL has an @ in it, so it may hold a user name or password (credentials go in .netrc)",
+                "[source.k] in cargo's configuration: [source.<name hidden: it has an @, so it may hold a password>] has a replace-with that names no [source] table and no [registries] index",
+                "[source.l] in cargo's configuration: it leads to an index that is not sparse+http(s)",
+            ]
+        );
+
+        // b's chain ends at crates.io's index, which may hold a password too
+        let tables = registry_replacements(&toml::from_str(config).unwrap(), &|_| None);
+        let secret = RegistryReplacements::new(tables, "sparse+https://user:password@x.example/");
+        assert_eq!(secret.followed.len(), 1, "{:?}", secret.followed);
+        assert!(
+            secret.ignored[0].1.contains("[source.b]"),
+            "{:?}",
+            secret.ignored
+        );
+
+        // Errors name both URLs, for the package or the replacement that they are about.
+        let a = "sparse+https://a.example/index/";
+        assert_eq!(
+            replaced.note_for(Some(a)),
+            format!(" (read in place of '{a}', by replace-with in cargo's configuration)")
+        );
+        assert_eq!(replaced.note_for(Some(CRATES_IO_SPARSE_URL)), "");
+        assert_eq!(
+            replaced.note_in(
+                format!("no x in 'sparse+https://mirror.example/index/' or '{crates_io}'"),
+                crates_io
+            ),
+            format!(
+                "no x in 'sparse+https://mirror.example/index/' or '{crates_io}'; note: \
+                 'sparse+https://mirror.example/index/' is read in place of '{a}', \
+                 by replace-with in cargo's configuration"
+            )
+        );
+    }
+
+    #[test]
+    fn test_replaced_read_is_checked_against_the_lockfiles_checksum() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (workspace, home) = (tmp.path().join("workspace"), tmp.path().join("home"));
+        std::fs::create_dir_all(workspace.join("src")).unwrap();
+        std::fs::write(workspace.join("src/lib.rs"), "").unwrap();
+        std::fs::write(
+            workspace.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nleaf = { version = \"1.0.0\", registry = \"own\" }\n",
+        )
+        .unwrap();
+        // Both indexes' caches hold leaf 1.0.0 with a checksum of zeros, so nothing is fetched.
+        let own = "sparse+https://own.example/index/";
+        let mirror = "sparse+https://mirror.example/index/";
+        let (zeros, ones) = ("0".repeat(64), "1".repeat(64));
+        let entry = format!(
+            r#"{{"name":"leaf","vers":"1.0.0","deps":[],"cksum":"{zeros}","features":{{}},"yanked":false}}"#
+        );
+        for url in [own, mirror] {
+            let index = index_for_url(&home, url).unwrap();
+            let leaf = KrateName::crates_io("leaf").unwrap();
+            write_cache_atomic(&home, &index, leaf, entry.as_bytes(), "etag: test").unwrap();
+        }
+        let target = serde_json::from_str(
+            r#"{"name":"x86_64-unknown-linux-gnu","os":"linux","arch":"x86_64","vendor":"unknown","env":"gnu","family":["unix"],"pointer_width":"64","endian":"little","unix":true,"windows":false}"#,
+        )
+        .unwrap();
+        let resolve = |checksum: Option<&str>, replaced: &RegistryReplacements| {
+            let checksum = checksum.map_or(String::new(), |c| format!("checksum = \"{c}\"\n"));
+            let lock = format!(
+                "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n \"leaf\",\n]\n\n[[package]]\nname = \"leaf\"\nversion = \"1.0.0\"\nsource = \"{own}\"\n{checksum}"
+            );
+            crate::lockfile_resolve::resolve_from_lockfile(
+                &workspace,
+                &lock,
+                &home,
+                CRATES_IO_SPARSE_URL,
+                replaced,
+                &target,
+                &[],
+                false,
+                &Default::default(),
+                false,
+            )
+            .map(|_| ())
+        };
+        let none = RegistryReplacements::default();
+        let replaced = RegistryReplacements {
+            followed: vec![(own.to_owned(), mirror.to_owned())],
+            ignored: Vec::new(),
+        };
+        assert_eq!(resolve(Some(&zeros), &replaced), Ok(()));
+        let differs = resolve(Some(&ones), &replaced).unwrap_err();
+        assert!(differs.contains("but Cargo.lock has 1111"), "{differs}");
+        let absent = resolve(None, &replaced).unwrap_err();
+        assert!(absent.contains("but Cargo.lock has none"), "{absent}");
+        assert_eq!(resolve(Some(&ones), &none), Ok(()));
+        assert_eq!(resolve(None, &none), Ok(()));
+    }
+
+    #[test]
+    fn test_any_at_sign_may_hold_userinfo() {
+        for (url, expected) in [
+            ("sparse+https://user:password@mirror.example/index/", true),
+            ("sparse+https://user@mirror.example/index/", true),
+            ("sparse+https:\\user:password@mirror.example/index/", true),
+            ("sparse+https://user:pass/word@mirror.example/index/", true),
+            ("user@mirror.example:8443/index/", true),
+            // no user name or password, and refused all the same
+            ("sparse+https://mirror.example/a@b/", true),
+            ("sparse+https://mirror.example:8443/index/", false),
+        ] {
+            assert_eq!(may_hold_userinfo(url), expected, "{url}");
+        }
+    }
+
+    #[test]
     fn source_to_index_url_classifies() {
+        let none = RegistryReplacements::default();
         let mirror = "sparse+https://mirror.example/";
         // crates.io — both lockfile spellings — redirects to the mirror.
         assert_eq!(
             source_to_index_url(
                 Some("registry+https://github.com/rust-lang/crates.io-index"),
-                mirror
+                mirror,
+                &none
             ),
             Some(mirror.into())
         );
         assert_eq!(
-            source_to_index_url(Some("sparse+https://index.crates.io/"), mirror),
+            source_to_index_url(Some("sparse+https://index.crates.io/"), mirror, &none),
             Some(mirror.into())
         );
         // Third-party registry passes through normalized.
         assert_eq!(
-            source_to_index_url(Some("registry+https://other.example/index"), mirror),
+            source_to_index_url(Some("registry+https://other.example/index"), mirror, &none),
             Some("sparse+https://other.example/index/".into())
         );
         assert_eq!(
             source_to_index_url(
                 Some("sparse+https://index.crates.io.example/private"),
-                mirror
+                mirror,
+                &none
             ),
             Some("sparse+https://index.crates.io.example/private/".into())
         );
         assert_eq!(
             source_to_index_url(
                 Some("sparse+https://registry.example/index.crates.io"),
-                mirror
+                mirror,
+                &none
             ),
             Some("sparse+https://registry.example/index.crates.io/".into())
         );
         // Non-registry sources → None.
         assert_eq!(
-            source_to_index_url(Some("git+https://github.com/x/y#abc"), mirror),
+            source_to_index_url(Some("git+https://github.com/x/y#abc"), mirror, &none),
             None
         );
-        assert_eq!(source_to_index_url(None, mirror), None);
+        assert_eq!(source_to_index_url(None, mirror, &none), None);
     }
 
     /// Regression for #20: an unreachable index must surface as an

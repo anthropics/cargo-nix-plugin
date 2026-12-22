@@ -28,6 +28,8 @@ struct LockPackage {
     version: String,
     #[serde(default)]
     source: Option<String>,
+    #[serde(default)]
+    checksum: Option<String>,
     /// Dependency references as they appear in Cargo.lock: "name" or "name version".
     #[serde(default)]
     dependencies: Vec<String>,
@@ -41,12 +43,15 @@ struct LockPackage {
 /// `crates_io_index` is the (already normalized) sparse index URL used for
 /// crates whose lockfile source is crates.io — callers obtain it via
 /// [`registry::resolve_crates_io_index`].
+/// `replaced` says which other registries are read from another index —
+/// callers obtain it via [`registry::resolve_registry_replacements`].
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_from_lockfile(
     workspace_root: &Path,
     cargo_lock: &str,
     cargo_home: &Path,
     crates_io_index: &str,
+    replaced: &registry::RegistryReplacements,
     target: &TargetDescription,
     root_features: &[String],
     no_default_features: bool,
@@ -55,6 +60,7 @@ pub fn resolve_from_lockfile(
 ) -> Result<WorkspaceResult, String> {
     // 1. Parse Cargo.lock
     let lock_packages = parse_lock_packages(cargo_lock)?;
+    replaced.warn_ignored(lock_packages.iter().filter_map(|p| p.source.as_deref()));
     let lockfile_hashes = parse_lockfile(cargo_lock)?;
 
     // 2. Parse workspace manifests
@@ -70,10 +76,10 @@ pub fn resolve_from_lockfile(
     let canonical_ws_root =
         std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
 
-    // Lockfile source string → sparse index URL (None for local/git).
-    // crates.io is redirected through `crates_io_index` for mirrors (#20).
+    // Lockfile source string → sparse index URL (None for local/git): crates.io
+    // through `crates_io_index` for mirrors (#20), others through `replaced`.
     let source_to_index_url =
-        |source: Option<&str>| registry::source_to_index_url(source, crates_io_index);
+        |source: Option<&str>| registry::source_to_index_url(source, crates_io_index, replaced);
 
     // Workspace members never carry a `source` in Cargo.lock; registry/git
     // crates always do. Cargo.lock can hold both a member and an external
@@ -95,7 +101,8 @@ pub fn resolve_from_lockfile(
             })
         })
         .collect();
-    let prefetched = registry::prefetch_index(cargo_home, &prefetch_jobs)?;
+    let prefetched = registry::prefetch_index(cargo_home, &prefetch_jobs)
+        .map_err(|e| replaced.note_in(e, crates_io_index))?;
 
     // Per-checkout cache of parsed git workspace manifests, so N crates from
     // one git repo (gitoxide: 36) don't re-walk/re-parse N times.
@@ -170,12 +177,32 @@ pub fn resolve_from_lockfile(
                         )
                         .map_err(|e| {
                             format!(
-                                "failed to look up {} {} in index '{}': {e}",
-                                pkg.name, pkg.version, url
+                                "failed to look up {} {} in index '{}'{}: {e}",
+                                pkg.name,
+                                pkg.version,
+                                url,
+                                replaced.note_for(pkg.source.as_deref())
                             )
                         })
                 })
                 .transpose()?;
+
+            if let Some(version) = &index_version {
+                replaced
+                    .check_checksum(
+                        pkg.source.as_deref(),
+                        &version.checksum.to_string(),
+                        pkg.checksum.as_deref(),
+                    )
+                    .map_err(|e| {
+                        format!(
+                            "cannot take {} {} from index '{}': {e}",
+                            pkg.name,
+                            pkg.version,
+                            index_url.as_deref().unwrap_or_default()
+                        )
+                    })?;
+            }
 
             // Set when we parsed a Cargo.toml at eval time (git/path deps).
             // Registry crates stay None — buildRustCrate auto-detects those
@@ -743,6 +770,7 @@ dependencies = [
             name: "serde".into(),
             version: "1.0.210".into(),
             source: Some("registry+https://github.com/rust-lang/crates.io-index".into()),
+            checksum: None,
             dependencies: vec![],
         };
         assert_eq!(resolve_pkg_source(&pkg), Some(SourceInfo::CratesIo));
@@ -754,6 +782,7 @@ dependencies = [
             name: "foo".into(),
             version: "0.1.0".into(),
             source: Some("git+https://github.com/user/foo.git?branch=main#abc123".into()),
+            checksum: None,
             dependencies: vec![],
         };
         assert_eq!(
@@ -779,12 +808,14 @@ dependencies = [
                 name: "http-body".into(),
                 version: "0.4.6".into(),
                 source: None,
+                checksum: None,
                 dependencies: vec![],
             },
             LockPackage {
                 name: "http-body".into(),
                 version: "1.0.1".into(),
                 source: None,
+                checksum: None,
                 dependencies: vec![],
             },
         ];
@@ -809,6 +840,7 @@ dependencies = [
             name: "tokio".into(),
             version: "1.49.0+vendor.1".into(),
             source: None,
+            checksum: None,
             dependencies: vec![],
         }];
         let dep_refs = vec!["tokio 1.49.0+vendor.1".to_string()];
@@ -826,6 +858,7 @@ dependencies = [
             name: "serde".into(),
             version: "1.0.210".into(),
             source: Some("registry+https://github.com/rust-lang/crates.io-index".into()),
+            checksum: None,
             dependencies: vec![],
         }];
         let dep_refs = vec![
@@ -849,6 +882,7 @@ dependencies = [
             name: "hyper".into(),
             version: "1.8.1".into(),
             source: None,
+            checksum: None,
             dependencies: vec![],
         }];
         // Bare name — only one hyper in lockfile, so no version suffix
@@ -988,6 +1022,7 @@ source = "git+https://example.com/repo?branch=main#abc123"
             cargo_lock,
             tmp.path(), // cargo_home — unused, no registry crates
             "sparse+https://index.crates.io/",
+            &Default::default(),
             &target,
             &[],
             false,
@@ -1110,6 +1145,7 @@ version = "0.1.0"
             cargo_lock,
             tmp.path(),
             "sparse+https://index.crates.io/",
+            &Default::default(),
             &target,
             &[],
             false,
@@ -1175,6 +1211,7 @@ version = "0.1.0"
             &cargo_lock,
             &ws, // cargo_home — unused, no registry crates
             "sparse+https://index.crates.io/",
+            &Default::default(),
             &linux_target(),
             &[],
             false,
@@ -1231,6 +1268,7 @@ version = "0.1.0"
             &cargo_lock,
             &ws,
             "sparse+https://index.crates.io/",
+            &Default::default(),
             &linux_target(),
             &[],
             false,
@@ -1300,6 +1338,7 @@ version = "0.1.0"
             cargo_lock,
             tmp.path(),
             "sparse+https://index.crates.io/",
+            &Default::default(),
             &linux_target(),
             &[],
             false,
@@ -1367,6 +1406,7 @@ version = "0.1.0"
             cargo_lock,
             ws,
             "sparse+https://index.crates.io/",
+            &Default::default(),
             &linux_target(),
             &["shared".into(), "b/only-b".into()],
             true, // noDefaultFeatures — isolate the seeding under test
@@ -1396,6 +1436,7 @@ version = "0.1.0"
             &cargo_lock,
             &ws,
             "sparse+https://index.crates.io/",
+            &Default::default(),
             &linux_target(),
             &["nope/x".into()],
             false,
@@ -1417,6 +1458,7 @@ version = "0.1.0"
             name: "foo".into(),
             version: "0.1.0".into(),
             source: Some("git+https://example.com/repo#abc123".into()),
+            checksum: None,
             dependencies: vec![],
         };
         // Just exercise the source parse + key format, since the full
