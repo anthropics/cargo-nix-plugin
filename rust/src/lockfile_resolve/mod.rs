@@ -525,9 +525,14 @@ impl ShortId {
 fn parse_lock_packages(cargo_lock: &str) -> Result<Vec<LockPackage>, String> {
     #[derive(serde::Deserialize)]
     struct Lock {
+        /// An old spelling of one more package, which cargo still reads.
+        root: Option<serde::de::IgnoredAny>,
         package: Vec<LockPackage>,
     }
     let lock: Lock = parse_toml(cargo_lock, "Cargo.lock")?;
+    if lock.root.is_some() {
+        return Err("Cargo.lock's [root] is not supported. Write it as [[package]].".into());
+    }
     Ok(lock.package)
 }
 
@@ -719,18 +724,23 @@ fn find_lock_dep_by_name_and_req<'a>(
             continue;
         }
         let version = parts.next();
-        let source = parts
-            .next()
-            .map(|s| s.trim_start_matches('(').trim_end_matches(')'));
-        let pkg = match version {
-            Some(version) => all_packages.iter().find(|p| {
-                p.name == name
-                    && p.version == version
-                    && source.is_none_or(|s| p.source.as_deref() == Some(s))
-            }),
-            None => all_packages.iter().find(|p| p.name == name),
+        let source = parts.next().map(|s| {
+            let inner = s.strip_prefix('(').and_then(|s| s.strip_suffix(')'));
+            without_commit(inner.unwrap_or(s))
+        });
+        let mut fits = all_packages.iter().filter(|p| {
+            p.name == name
+                && version.is_none_or(|v| p.version == v)
+                && source.is_none_or(|s| p.source.as_deref().map(without_commit) == Some(s))
+        });
+        // Cargo ignores some such references, and follows those that only spell
+        // the source's URL differently. A current lockfile has neither kind.
+        let (Some(pkg), None) = (fits.next(), fits.next()) else {
+            return Err(format!(
+                "a reference to {name} in Cargo.lock does not fit exactly one package. \
+                 Correct that line."
+            ));
         };
-        let Some(pkg) = pkg else { continue };
 
         let Ok(v) = semver::Version::parse(&pkg.version) else {
             unparseable_fallback.get_or_insert(pkg);
@@ -760,6 +770,14 @@ fn find_lock_dep_by_name_and_req<'a>(
         }
     }
     Ok(found.or(unparseable_fallback))
+}
+
+/// A source as a reference spells it: a git source has no `#<commit>` there.
+fn without_commit(source: &str) -> &str {
+    match source.split_once('#') {
+        Some((url, _)) if url.starts_with("git+") => url,
+        _ => source,
+    }
 }
 
 /// Determine the source info for a lockfile package.
@@ -951,6 +969,30 @@ dependencies = [
         let req = semver::VersionReq::parse("^1").unwrap();
         let got = find_lock_dep_by_name_and_req("serde", &req, &dep_refs, &packages).unwrap();
         assert_eq!(got.map(|p| p.version.as_str()), Some("1.0.210"));
+    }
+
+    #[test]
+    fn a_reference_must_fit_exactly_one_package() {
+        let lock = "[[package]]\nname = 'foo'\nversion = '1.0.0'\nsource = 'git+https://x#a'\n\
+                    [[package]]\nname = 'foo'\nversion = '2.0.0'\nsource = 'git+https://x#a'\n";
+        let packages = parse_lock_packages(lock).unwrap();
+        for (reference, expected) in [
+            ("foo", None),
+            ("foo 1.0.0", Some("1.0.0")),
+            ("foo 1.0.0 (git+https://x)", Some("1.0.0")),
+            ("foo 1.0.0 (git+https://x#a)", Some("1.0.0")),
+            ("foo 1.0.0 (git+https://x))", None),
+            ("foo 1.0.0 (git+https://x/.)", None),
+        ] {
+            let refs = [reference.to_string()];
+            let got =
+                find_lock_dep_by_name_and_req("foo", &semver::VersionReq::STAR, &refs, &packages);
+            let got = got.ok().map(|p| p.unwrap().version.as_str());
+            assert_eq!(got, expected, "{reference}");
+        }
+
+        let err = parse_lock_packages(&lock.replacen("[[package]]", "[root]", 1)).unwrap_err();
+        assert!(err.contains("[root]"), "{err}");
     }
 
     /// An index dep whose version req doesn't match any lockfile entry
