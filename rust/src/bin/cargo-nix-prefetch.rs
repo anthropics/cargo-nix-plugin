@@ -97,8 +97,12 @@ fn main() -> ExitCode {
         &workspace_root,
         &ambient_cargo_home,
     );
+    // Evaluation looks these up in the cargo home that it is given, so a
+    // replacement that only the ambient one has would not be found there.
+    let replaced =
+        registry::resolve_registry_replacements(&workspace_root, &cargo_home, &crates_io_url);
 
-    let jobs = match collect_jobs(&cargo_lock, &crates_io_url) {
+    let jobs = match collect_jobs(&cargo_lock, &crates_io_url, &replaced) {
         Ok(j) => j,
         Err(e) => {
             eprintln!("error: {e}");
@@ -112,6 +116,9 @@ fn main() -> ExitCode {
         lockfile.display()
     );
     eprintln!("cargo-nix-prefetch: crates.io index → {crates_io_url}");
+    for (own, instead) in &replaced.followed {
+        eprintln!("cargo-nix-prefetch: replaced index  → {instead} for {own}");
+    }
     eprintln!(
         "cargo-nix-prefetch: cache dir       → {}",
         cargo_home.display()
@@ -159,6 +166,7 @@ fn report_missing(cargo_home: &Path, jobs: &[registry::PrefetchJob]) -> ExitCode
 fn collect_jobs(
     cargo_lock: &str,
     crates_io_url: &str,
+    replaced: &registry::RegistryReplacements,
 ) -> Result<Vec<registry::PrefetchJob>, String> {
     #[derive(serde::Deserialize)]
     struct Lock {
@@ -176,9 +184,12 @@ fn collect_jobs(
     let lock: Lock =
         toml::from_str(cargo_lock).map_err(|e| format!("failed to parse Cargo.lock: {e}"))?;
 
+    replaced.warn_ignored(lock.package.iter().filter_map(|p| p.source.as_deref()));
     let mut jobs = Vec::new();
     for pkg in lock.package {
-        let Some(url) = registry::source_to_index_url(pkg.source.as_deref(), crates_io_url) else {
+        let Some(url) =
+            registry::source_to_index_url(pkg.source.as_deref(), crates_io_url, replaced)
+        else {
             continue; // path/git
         };
         // No de-dup here: prefetch_index merges by (url, name) itself
