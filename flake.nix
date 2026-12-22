@@ -125,6 +125,11 @@
             pluginSrc = ./.;
           };
 
+          registry-source-test = pkgs.callPackage ./tests/registry-source-test.nix {
+            inherit plugin nix;
+            pluginSrc = ./.;
+          };
+
           workspace-files-test = pkgs.callPackage ./tests/workspace-files-test.nix {
             inherit plugin nix;
           };

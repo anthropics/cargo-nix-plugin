@@ -405,7 +405,9 @@ let
         }
     else if sourceType == "crates-io" then
       {
-        workspace_member = null;
+        # As in cargo, a registry crate is the package at the top of its
+        # download. A search could find another one below it.
+        workspace_member = ".";
         src = pkgs.fetchurl {
           name = "${crateInfo.crateName}-${crateInfo.version}.tar.gz";
           url = "https://static.crates.io/crates/${crateInfo.crateName}/${crateInfo.crateName}-${crateInfo.version}.crate";
@@ -424,7 +426,7 @@ let
         fetch = reg.fetchurl or pkgs.fetchurl;
       in
       {
-        workspace_member = null;
+        workspace_member = ".";
         src = fetch {
           name = "${crateInfo.crateName}-${crateInfo.version}.tar.gz";
           url = "${reg.dl}/${crateInfo.crateName}/${crateInfo.version}/download";
