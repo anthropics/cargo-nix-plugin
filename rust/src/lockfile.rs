@@ -26,7 +26,7 @@ struct LockPackage {
 }
 
 /// Like `toml::from_str`, but the error carries position and message only, never a line of the file.
-pub(crate) fn parse_toml<T: DeserializeOwned>(s: &str, what: impl Display) -> Result<T, String> {
+pub fn parse_toml<T: DeserializeOwned>(s: &str, what: impl Display) -> Result<T, String> {
     toml::from_str(s).map_err(|e| {
         let at = e.span().map_or_else(String::new, |span| {
             let before = &s.as_bytes()[..span.start.min(s.len())];
@@ -49,7 +49,7 @@ pub(crate) fn parse_toml<T: DeserializeOwned>(s: &str, what: impl Display) -> Re
 /// are not held to the paths that the evaluation itself may read. The refusal
 /// has `ErrorKind::Other`, which the standard library gives to no error of
 /// its own.
-pub(crate) fn read_in_tree(root: &Path, path: &Path) -> std::io::Result<String> {
+pub fn read_in_tree(root: &Path, path: &Path) -> std::io::Result<String> {
     let real = path.canonicalize()?;
     if !real.starts_with(canonical_dir(root)?) {
         return Err(std::io::Error::other(format!(
@@ -67,7 +67,7 @@ pub(crate) fn canonical_dir(dir: &Path) -> std::io::Result<PathBuf> {
 
 /// The source tree that a workspace or path dependency at `dir` is part of:
 /// the whole store object if it is in the nix store, else `dir` itself.
-pub(crate) fn source_tree(dir: &Path) -> PathBuf {
+pub fn source_tree(dir: &Path) -> PathBuf {
     let store_object = canonical_dir(dir).ok().and_then(|real| {
         // The prefix is not fixed, as a chroot store has its own.
         real.ancestors()

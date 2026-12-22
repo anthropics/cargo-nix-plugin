@@ -30,6 +30,7 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use cargo_nix_plugin_core::lockfile::{parse_toml, read_in_tree, source_tree};
 use cargo_nix_plugin_core::registry;
 
 fn main() -> ExitCode {
@@ -69,9 +70,15 @@ fn main() -> ExitCode {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."))
         .to_path_buf();
+    let named_by_user = lockfile.is_some();
     let lockfile = lockfile.unwrap_or_else(|| workspace_root.join("Cargo.lock"));
 
-    let cargo_lock = match std::fs::read_to_string(&lockfile) {
+    let cargo_lock = if named_by_user {
+        std::fs::read_to_string(&lockfile)
+    } else {
+        read_in_tree(&source_tree(&workspace_root), &lockfile)
+    };
+    let cargo_lock = match cargo_lock {
         Ok(s) => s,
         Err(e) => {
             eprintln!("error: failed to read {}: {e}", lockfile.display());
@@ -193,8 +200,7 @@ fn collect_jobs(
         source: Option<String>,
     }
 
-    let lock: Lock =
-        toml::from_str(cargo_lock).map_err(|e| format!("failed to parse Cargo.lock: {e}"))?;
+    let lock: Lock = parse_toml(cargo_lock, "Cargo.lock")?;
 
     replaced.warn_ignored(lock.package.iter().filter_map(|p| p.source.as_deref()));
     let mut jobs = Vec::new();
