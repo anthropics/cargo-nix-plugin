@@ -167,6 +167,9 @@ let
         against this checkout.
       '';
 
+  # A URL for a message: all before its last `@` may be a login, and is hidden.
+  redacted = url: if lib.hasInfix "@" url then "***@" + lib.last (lib.splitString "@" url) else url;
+
   # Build the target description from stdenv if not provided
   defaultTarget = makeDefaultTarget stdenv.hostPlatform;
 
@@ -276,7 +279,7 @@ let
         rev = builtins.elemAt hashSplit 1;
       in
       if hashSplit == null then
-        throw "cargo-nix-plugin: git source '${raw}' in Cargo.lock has no #rev"
+        throw "cargo-nix-plugin: git source '${redacted raw}' in Cargo.lock has no #rev"
       else
         {
           name = "${url}#${rev}";
@@ -427,7 +430,7 @@ let
         reg =
           extraRegistries.${index} or (throw ''
             crate ${crateInfo.crateName}-${crateInfo.version} is from
-            registry ${index}, which is not configured. Add an entry
+            registry ${redacted index}, which is not configured. Add an entry
             to `extraRegistries`.
           '');
         fetch = reg.fetchurl or pkgs.fetchurl;

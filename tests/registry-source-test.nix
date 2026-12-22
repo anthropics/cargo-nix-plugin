@@ -30,7 +30,7 @@ let
     in
     (import ${pluginSrc}/lib {
       pkgs = import ${pkgs.path} { system = "${pkgs.stdenv.hostPlatform.system}"; };
-      crateOverrides.dep = _: { src = builtins.storePath download; };
+      crateOverrides.dep = _: if download == null then { } else { src = builtins.storePath download; };
       cargoLock = "package = []";
       metadata = builtins.toJSON {
         packages = [
@@ -89,6 +89,15 @@ pkgs.runCommand "cargo-nix-plugin-registry-source-test"
     }
     refused null "dep at /dep is outside"
     refused '"other+https://example.com/"' "dep is from an unsupported kind"
+
+    # With no override, the error names the unconfigured registry, less its login.
+    nix-instantiate ${dep} --option plugin-files "${plugin}/lib/nix/plugins" \
+      --argstr source sparse+https://CANARY@example.com/ --arg download null 2> err || true
+    if grep -q CANARY err || ! grep -qF 'registry ***@example.com/,' err; then
+      cat err
+      echo "FAIL: expected an error that hides the registry's login"
+      exit 1
+    fi
 
     echo "PASS: registry crates are built from the top of their download" > $out
   ''

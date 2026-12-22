@@ -54,7 +54,7 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             other => {
-                eprintln!("error: unknown argument '{other}'");
+                eprintln!("error: unknown argument '{}'", registry::redacted(other));
                 print_usage();
                 return ExitCode::from(2);
             }
