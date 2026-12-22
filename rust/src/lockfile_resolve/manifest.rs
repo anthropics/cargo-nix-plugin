@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use crate::lockfile::parse_toml;
 use crate::resolve::{BinTarget, TestTarget};
 
 /// Parsed workspace Cargo.toml — just what we need for workspace member info.
@@ -75,7 +76,7 @@ pub(super) struct ManifestDep {
 fn read_toml(path: &Path) -> Result<toml::Value, String> {
     let s = std::fs::read_to_string(path)
         .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
-    toml::from_str(&s).map_err(|e| format!("Failed to parse {}: {e}", path.display()))
+    parse_toml(&s, path.display())
 }
 
 /// Parse `[workspace.dependencies]` and `[workspace.package]`.
@@ -243,8 +244,7 @@ pub(super) fn parse_workspace(workspace_root: &Path) -> Result<WorkspaceManifest
         let Ok(toml_str) = std::fs::read_to_string(&manifest) else {
             continue;
         };
-        let toml: toml::Value = toml::from_str(&toml_str)
-            .map_err(|e| format!("Failed to parse {}: {e}", manifest.display()))?;
+        let toml: toml::Value = parse_toml(&toml_str, manifest.display())?;
         let Some(pkg) = toml.get("package") else {
             continue;
         };
@@ -664,8 +664,7 @@ impl GitCheckout {
                 let Ok(s) = std::fs::read_to_string(&manifest) else {
                     continue;
                 };
-                let toml: toml::Value = toml::from_str(&s)
-                    .map_err(|e| format!("git checkout: parse {}: {e}", manifest.display()))?;
+                let toml: toml::Value = parse_toml(&s, manifest.display())?;
                 push(&toml, &member_dir)?;
             }
         }
