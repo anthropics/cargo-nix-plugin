@@ -14,7 +14,7 @@ use std::str::FromStr;
 
 use crate::cfg_eval::{matches_target, TargetDescription};
 use crate::feature_resolve::{self, DepFeatureInfo, PackageFeatureInfo};
-use crate::lockfile::parse_lockfile;
+use crate::lockfile::{parse_lockfile, parse_toml};
 use crate::registry;
 use crate::resolve::{CrateInfo, DepInfo, SourceInfo, WorkspaceResult};
 
@@ -471,8 +471,7 @@ fn parse_lock_packages(cargo_lock: &str) -> Result<Vec<LockPackage>, String> {
     struct Lock {
         package: Vec<LockPackage>,
     }
-    let lock: Lock =
-        toml::from_str(cargo_lock).map_err(|e| format!("Failed to parse Cargo.lock: {e}"))?;
+    let lock: Lock = parse_toml(cargo_lock, "Cargo.lock")?;
     Ok(lock.package)
 }
 

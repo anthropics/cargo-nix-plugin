@@ -4,8 +4,9 @@
 //! Parse Cargo.lock for sha256 checksums and convert hex to SRI format.
 
 use base64::{engine::general_purpose::STANDARD, Engine};
-use serde::Deserialize;
+use serde::{de::DeserializeOwned, Deserialize};
 use std::collections::HashMap;
+use std::fmt::Display;
 
 /// Parsed lockfile checksums: (name, version) -> SRI hash
 pub type LockfileHashes = HashMap<(String, String), String>;
@@ -23,11 +24,27 @@ struct LockPackage {
     checksum: Option<String>,
 }
 
+/// Like `toml::from_str`, but the error carries position and message only, never a line of the file.
+pub(crate) fn parse_toml<T: DeserializeOwned>(s: &str, what: impl Display) -> Result<T, String> {
+    toml::from_str(s).map_err(|e| {
+        let at = e.span().map_or_else(String::new, |span| {
+            let before = &s.as_bytes()[..span.start.min(s.len())];
+            let line = 1 + before.iter().filter(|&&b| b == b'\n').count();
+            let tail = before.rsplit(|&b| b == b'\n').next().unwrap_or(before);
+            let col = 1 + String::from_utf8_lossy(tail).chars().count();
+            format!(" at line {line}, column {col}")
+        });
+        format!(
+            "Failed to parse {what}: TOML parse error{at}: {}",
+            e.message()
+        )
+    })
+}
+
 /// Parse a Cargo.lock string and extract checksums by (name, version),
 /// converting hex sha256 to SRI format.
 pub fn parse_lockfile(cargo_lock: &str) -> Result<LockfileHashes, String> {
-    let lock: CargoLock =
-        toml::from_str(cargo_lock).map_err(|e| format!("Failed to parse Cargo.lock: {e}"))?;
+    let lock: CargoLock = parse_toml(cargo_lock, "Cargo.lock")?;
     let mut hashes = LockfileHashes::new();
     for pkg in &lock.package {
         if let Some(checksum) = &pkg.checksum {
@@ -154,7 +171,11 @@ checksum = "49f1f14873335454500d59611f1cf4a4b0f786f9ac11f4312a78e4cf2566695b"
 
     #[test]
     fn parse_lockfile_rejects_bad_input() {
-        assert!(parse_lockfile("not a lockfile").is_err());
+        let err = parse_lockfile("MARKER is not a lockfile").unwrap_err();
+        assert!(
+            err.contains("line 1, column") && !err.contains("MARKER"),
+            "{err}"
+        );
         assert!(hex_to_sri("abc").is_none());
         let lock = "[[package]]\nname = \"a\"\nversion = \"1.0.0\"\nchecksum = \"zz\"\n";
         assert!(parse_lockfile(lock).is_err());
