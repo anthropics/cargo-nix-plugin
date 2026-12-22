@@ -200,21 +200,32 @@ fn lookup_crate_inner(
         .ok_or_else(|| format!("crate '{name}' not found in remote index '{url}'"))
 }
 
-/// Extract the hostname (without port) from a registry URL.
-/// e.g. `sparse+https://index.crates.io/` → `index.crates.io`,
-/// `sparse+http://mirror:8081/` → `mirror`.
+/// The host a request to this registry URL actually connects to — the
+/// URI authority's host as the HTTP client parses it, i.e. with any
+/// `user:pass@` userinfo and `:port` removed and an IPv6 literal's brackets
+/// dropped. e.g. `sparse+https://index.crates.io/` → `index.crates.io`,
+/// `sparse+http://mirror:8081/` → `mirror`, `https://[::1]:8080/` → `::1`,
+/// `https://decoy:x@mirror/` → `mirror` (not `decoy`).
 ///
-/// Only the host is needed for `.netrc` lookup.
-fn host_from_url(url: &str) -> Option<&str> {
+/// This is the `.netrc` lookup key, so it must agree with where the
+/// credentials are then sent: taking everything before the first `:` would
+/// key `https://internal-host:x@elsewhere/` on `internal-host` while the
+/// request — and the `Authorization` header — goes to `elsewhere`.
+fn host_from_url(url: &str) -> Option<String> {
     let url = url
         .strip_prefix("sparse+")
         .or_else(|| url.strip_prefix("registry+"))
         .unwrap_or(url);
-    let url = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))?;
-    let authority = url.split('/').next()?;
-    Some(authority.split(':').next().unwrap_or(authority))
+    let uri: http::Uri = url.parse().ok()?;
+    if !matches!(uri.scheme_str(), Some("http" | "https")) {
+        return None;
+    }
+    let host = uri.host()?;
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    (!host.is_empty()).then(|| host.to_owned())
 }
 
 /// Look up credentials for a URL's host in ~/.netrc (or $NETRC).
@@ -234,7 +245,7 @@ fn netrc_credentials_for_url(url: &str) -> Option<(String, String)> {
     let machine = netrc
         .hosts
         .iter()
-        .find(|(name, _)| name == host)
+        .find(|(name, _)| *name == host)
         .map(|(_, m)| m)
         .or(netrc.default.as_ref())?;
 
@@ -452,7 +463,10 @@ fn do_fetch_one(
             agent_req = agent_req.header(key.as_str(), v);
         }
     }
-    if let Some((user, password)) = netrc_credentials_for_url(url) {
+    // Credentials are looked up for the URI this request goes to (not the
+    // configured index URL string), so they can only ever be sent to the
+    // host they were stored for.
+    if let Some((user, password)) = netrc_credentials_for_url(&uri) {
         let credentials =
             base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"));
         agent_req = agent_req.header("authorization", &format!("Basic {credentials}"));
@@ -1369,19 +1383,38 @@ mod tests {
     #[test]
     fn test_host_from_url() {
         assert_eq!(
-            host_from_url("sparse+https://index.crates.io/"),
+            host_from_url("sparse+https://index.crates.io/").as_deref(),
             Some("index.crates.io")
         );
         assert_eq!(
             host_from_url(
                 "sparse+https://artifactory.example.com/artifactory/api/cargo/crates-mirror/index/"
-            ),
+            )
+            .as_deref(),
             Some("artifactory.example.com")
         );
         assert_eq!(
-            host_from_url("sparse+http://mirror.example:8081/index/"),
+            host_from_url("sparse+http://mirror.example:8081/index/").as_deref(),
             Some("mirror.example")
         );
+        // userinfo is not the host: the key must be where the request goes
+        assert_eq!(
+            host_from_url("sparse+https://internal-host:x@elsewhere.example/index/").as_deref(),
+            Some("elsewhere.example")
+        );
+        assert_eq!(
+            host_from_url("https://user@mirror.example/").as_deref(),
+            Some("mirror.example")
+        );
+        // IPv6 literals: port split must not eat the address
+        assert_eq!(
+            host_from_url("sparse+https://[2001:db8::1]:8081/").as_deref(),
+            Some("2001:db8::1")
+        );
+        assert_eq!(host_from_url("http://[::1]/index/").as_deref(), Some("::1"));
+        // not an http(s) URL → no netrc lookup at all
+        assert_eq!(host_from_url("file:///srv/index/"), None);
+        assert_eq!(host_from_url("sparse+ftp://mirror.example/"), None);
     }
 
     /// Integration test: fetch a crate from the remote sparse index into
