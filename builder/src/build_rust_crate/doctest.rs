@@ -69,7 +69,7 @@ fn doctest_args(
         "--test".into(),
         "--crate-name".into(),
         crate_name.into(),
-        lib_src.into(),
+        super::util::source_arg(lib_src),
     ];
 
     // Only Rust-linkable crate types make sense for a doc target; a bin/

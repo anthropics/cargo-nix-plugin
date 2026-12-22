@@ -220,7 +220,7 @@ pub fn run(config: &mut BuildConfig) -> Result<(), Box<dyn std::error::Error>> {
         cmd.env("CARGO_PRIMARY_PACKAGE", "1");
         cmd.arg("--crate-name")
             .arg("build_script_build")
-            .arg(&script)
+            .arg(super::util::source_arg(&script))
             .arg("--crate-type")
             .arg("bin")
             .arg("--out-dir")
