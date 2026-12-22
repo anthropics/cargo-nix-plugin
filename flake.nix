@@ -32,28 +32,17 @@
         f: nixpkgs.lib.genAttrs supportedSystems (system: f (import nixpkgs { inherit system; }));
 
       # Nix versions to build the plugin against and test with.
-      # Each entry maps a suffix to { components, binary } attribute paths
-      # under pkgs.nixVersions. Track what the locked nixpkgs still ships;
-      # nixpkgs aggressively removes EOL nix releases.
+      # Each entry maps a suffix to an attribute under pkgs.nixVersions. Track
+      # what the locked nixpkgs still ships; nixpkgs aggressively removes EOL
+      # nix releases. The tests use its nix-cli, as the full nix package would
+      # first run Nix's own test suite.
       nixVersions = {
-        "2_34" = {
-          components = "nixComponents_2_34";
-          binary = "nix_2_34";
-        };
-        "2_35" = {
-          components = "nixComponents_2_35";
-          binary = "nix_2_35";
-        };
-        "2_36" = {
-          components = "nixComponents_2_36";
-          binary = "nix_2_36";
-        };
+        "2_34" = "nixComponents_2_34";
+        "2_35" = "nixComponents_2_35";
+        "2_36" = "nixComponents_2_36";
         # Pre-release: catches plugin ABI breaks before the next stable
         # nix release lands. Expected to break occasionally on nixpkgs bumps.
-        "git" = {
-          components = "nixComponents_git";
-          binary = "git";
-        };
+        "git" = "nixComponents_git";
       };
 
       # Build the plugin against a specific nix version's components.
@@ -162,9 +151,8 @@
         builtins.foldl' (
           acc: ver:
           let
-            cfg = nixVersions.${ver};
-            components = pkgs.nixVersions.${cfg.components};
-            nix = pkgs.nixVersions.${cfg.binary};
+            components = pkgs.nixVersions.${nixVersions.${ver}};
+            nix = components.nix-cli;
             plugin = mkPlugin pkgs components;
             tests = mkTests pkgs plugin nix;
             # The UBSan build statically links compiler-rt's minimal
@@ -253,9 +241,8 @@
         builtins.foldl' (
           acc: ver:
           let
-            cfg = nixVersions.${ver};
-            components = pkgs.nixVersions.${cfg.components};
-            nix = pkgs.nixVersions.${cfg.binary};
+            components = pkgs.nixVersions.${nixVersions.${ver}};
+            nix = components.nix-cli;
             plugin = mkPlugin pkgs components;
             tests = mkTests pkgs plugin nix;
           in
