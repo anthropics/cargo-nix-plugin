@@ -423,7 +423,7 @@ compiles too — `extraCfgs` only affects dependency resolution.
   ```
 
   For other Nix versions, build the matching per-version attribute, e.g.
-  `.#cargo-nix-plugin-nix_2_31` to pair with `nixVersions.nix_2_31`. The
+  `.#cargo-nix-plugin-nix_2_35` to pair with `nixVersions.nix_2_35`. The
   flake's `nixVersions` set (in `flake.nix`) lists what's currently built;
   Nix >= 2.30 is required.
 

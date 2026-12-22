@@ -61,7 +61,7 @@ static std::string remapStorePath(Store &store, const std::string &path) {
 }
 
 static void prim_resolveCargoWorkspace(EvalState &state, const PosIdx pos,
-                                        Value **args, Value &v) {
+                                        Value *const *args, Value &v) {
     state.forceAttrs(*args[0], pos,
         "while evaluating the argument to builtins.resolveCargoWorkspace");
 
@@ -107,9 +107,18 @@ static void prim_resolveCargoWorkspace(EvalState &state, const PosIdx pos,
     parseJSON(state, result, v);
 }
 
-static void prim_cargoNixApiLevel(EvalState &, const PosIdx, Value **, Value &v) {
+static void prim_cargoNixApiLevel(EvalState &, const PosIdx, Value *const *, Value &v) {
     v.mkInt(cargo_nix_api_level());
 }
+
+// Nix >=2.36 passes a CallSite, which holds the position, instead of a PosIdx.
+template<auto prim>
+static constexpr auto adapt = [](EvalState &state, auto site, Value *const *args, Value &v) {
+    if constexpr (requires { site.pos; })
+        prim(state, site.pos, args, v);
+    else
+        prim(state, site, args, v);
+};
 
 // Nix >=2.34 renamed PrimOp::fun to PrimOp::impl (see CMakeLists.txt).
 static RegisterPrimOp rp(PrimOp {
@@ -126,9 +135,9 @@ static RegisterPrimOp rp(PrimOp {
       - `rootFeatures` (optional): List of features to enable (defaults to `["default"]`)
     )",
 #ifdef NIX_PRIMOP_HAS_IMPL
-    .impl = prim_resolveCargoWorkspace,
+    .impl = adapt<prim_resolveCargoWorkspace>,
 #else
-    .fun = prim_resolveCargoWorkspace,
+    .fun = adapt<prim_resolveCargoWorkspace>,
 #endif
 });
 
@@ -141,8 +150,8 @@ static RegisterPrimOp rpApiLevel(PrimOp {
     .arity = 0,
     .doc = "Internal: contract version of the loaded cargo-nix-plugin resolver.",
 #ifdef NIX_PRIMOP_HAS_IMPL
-    .impl = prim_cargoNixApiLevel,
+    .impl = adapt<prim_cargoNixApiLevel>,
 #else
-    .fun = prim_cargoNixApiLevel,
+    .fun = adapt<prim_cargoNixApiLevel>,
 #endif
 });
