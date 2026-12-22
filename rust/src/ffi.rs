@@ -157,7 +157,8 @@ pub unsafe extern "C" fn resolve_cargo_workspace(
             0
         }
         Err(e) => {
-            let msg = CString::new(e).unwrap();
+            let msg = CString::new(e)
+                .unwrap_or_else(|_| CString::new("error message contained a NUL byte").unwrap());
             unsafe { *err_out = msg.into_raw() };
             1
         }
