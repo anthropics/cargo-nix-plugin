@@ -94,6 +94,9 @@ impl DepInfo {
     }
 }
 
+/// A crate's normal, build and dev dependencies.
+pub(crate) type DepLists = (Vec<DepInfo>, Vec<DepInfo>, Vec<DepInfo>);
+
 /// An integration-test target: `tests/foo.rs` / `tests/foo/main.rs`
 /// autodiscovery or a `[[test]]` table entry.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -158,6 +161,21 @@ fn shorten_id(id: &PackageId, name_counts: &HashMap<String, usize>) -> String {
         }
     }
     repr.clone()
+}
+
+fn lib_target(pkg: &Package) -> Option<&cargo_metadata::Target> {
+    pkg.targets.iter().find(|t| {
+        t.kind.iter().any(|k| {
+            matches!(
+                k,
+                TargetKind::Lib
+                    | TargetKind::CDyLib
+                    | TargetKind::DyLib
+                    | TargetKind::RLib
+                    | TargetKind::ProcMacro
+            )
+        })
+    })
 }
 
 /// Add a package to the result under its id. Two packages with one id would
@@ -269,21 +287,10 @@ pub fn resolve_workspace(
             &pkgs_by_id,
             target,
             &resolved_features,
-        );
+        )?;
 
         // Extract build targets
-        let lib_target = pkg.targets.iter().find(|t| {
-            t.kind.iter().any(|k| {
-                matches!(
-                    k,
-                    TargetKind::Lib
-                        | TargetKind::CDyLib
-                        | TargetKind::DyLib
-                        | TargetKind::RLib
-                        | TargetKind::ProcMacro
-                )
-            })
-        });
+        let lib_target = lib_target(pkg);
 
         let build_target = pkg
             .targets
@@ -518,26 +525,27 @@ fn resolve_dependencies(
     pkgs_by_id: &HashMap<&PackageId, &Package>,
     target: &TargetDescription,
     resolved_features: &[String],
-) -> (Vec<DepInfo>, Vec<DepInfo>, Vec<DepInfo>) {
+) -> Result<DepLists, String> {
     let mut deps = Vec::new();
     let mut build_deps = Vec::new();
     let mut dev_deps = Vec::new();
 
     let Some(node) = node else {
-        return (deps, build_deps, dev_deps);
+        return Ok((deps, build_deps, dev_deps));
     };
 
     let activated_opt_deps = activated_optional_deps(pkg, resolved_features);
 
-    // Build a lookup of node deps: normalized name -> Vec<(PackageId, dep_name_in_node)>
-    let mut node_dep_lookup: HashMap<String, Vec<(&PackageId, &str)>> = HashMap::new();
+    // The node's resolved edges, by the normalized name of the package each leads to.
+    let mut node_dep_lookup: HashMap<String, Vec<(&cargo_metadata::NodeDep, &Package)>> =
+        HashMap::new();
     for node_dep in &node.deps {
         if let Some(dep_pkg) = pkgs_by_id.get(&node_dep.pkg) {
             let normalized = normalize_name(dep_pkg.name.as_ref());
             node_dep_lookup
                 .entry(normalized)
                 .or_default()
-                .push((&node_dep.pkg, &node_dep.name));
+                .push((node_dep, dep_pkg));
         }
     }
 
@@ -560,27 +568,78 @@ fn resolve_dependencies(
         }
 
         let normalized = normalize_name(&dep.name);
-        let resolved_pkg_id = node_dep_lookup.get(&normalized).and_then(|candidates| {
-            if candidates.len() == 1 {
-                Some(candidates[0].0)
-            } else {
+        let resolved_pkg_id = match node_dep_lookup.get(&normalized).map(Vec::as_slice) {
+            None => None,
+            Some([(only, _)]) => Some(&only.pkg),
+            Some(candidates) => {
+                // Cargo has made the choice. It calls a resolved edge by the
+                // dependency's key if that is a rename, else by the library
+                // name of the package that the edge leads to, and lists the
+                // kinds and targets of the dependencies that the edge serves.
+                let is_for_this_dependency = |edge: &cargo_metadata::NodeDep, to: &Package| {
+                    let is_staticlib =
+                        |t: &&cargo_metadata::Target| t.kind.contains(&TargetKind::StaticLib);
+                    let lib = lib_target(to).or_else(|| to.targets.iter().find(is_staticlib));
+                    let name = match (&dep.rename, lib) {
+                        (Some(rename), _) => normalize_name(rename),
+                        (None, Some(lib)) => normalize_name(&lib.name),
+                        (None, None) => normalize_name(&to.name),
+                    };
+                    // Cargo before 1.41 lists no kinds.
+                    let serves = edge.dep_kinds.is_empty()
+                        || (edge.dep_kinds.iter())
+                            .any(|k| k.kind == dep.kind && k.target == dep.target);
+                    edge.name == name && serves
+                };
                 // semver::VersionReq won't match a pre-release unless the
                 // req names one, but cargo can lock one for a plain req via
                 // [patch]/--precise/git. Fall back to the stripped version
                 // (like find_lock_dep_by_name_and_req) so the edge isn't
                 // silently dropped.
-                candidates.iter().find_map(|(pkg_id, _)| {
-                    let candidate_pkg = pkgs_by_id.get(pkg_id)?;
-                    let v = &candidate_pkg.version;
+                let in_range = |to: &Package| {
+                    let v = &to.version;
                     let stripped = semver::Version::new(v.major, v.minor, v.patch);
-                    if dep.req.matches(v) || dep.req.matches(&stripped) {
-                        Some(*pkg_id)
-                    } else {
-                        None
+                    dep.req.matches(v) || dep.req.matches(&stripped)
+                };
+                let admitted: Vec<&Package> = candidates
+                    .iter()
+                    .filter(|(edge, to)| is_for_this_dependency(edge, to) && in_range(to))
+                    .map(|(_, to)| *to)
+                    .collect();
+                // Two edges can bear one name: a rename that equals another
+                // package's library name. Then the place that the dependency
+                // declares decides, if it is where just one of them is from.
+                let is_from_there = |to: &&Package| match (&dep.path, &dep.source) {
+                    (Some(path), _) => to.manifest_path.parent() == Some(path.as_path()),
+                    (None, Some(declared)) => (to.source.as_ref())
+                        .is_some_and(|s| s.repr.split('#').next() == Some(&declared.repr)),
+                    (None, None) => false,
+                };
+                let from_there: Vec<&Package> =
+                    admitted.iter().copied().filter(is_from_there).collect();
+                match (admitted.as_slice(), from_there.as_slice()) {
+                    // No edge is named as foreseen here: the first in range, as before.
+                    ([], _) => (candidates.iter())
+                        .find(|(_, to)| in_range(to))
+                        .map(|(edge, _)| &edge.pkg),
+                    ([only], _) | (_, [only]) => Some(&only.id),
+                    _ => {
+                        return Err(format!(
+                            "{} {}: the metadata resolves the dependency \"{}\" to {} packages \
+                             named {}, and nothing in it says which is meant. Give each such \
+                             dependency a key of its own (`other-key = {{ package = \"{}\", ... \
+                             }}`).",
+                            pkg.name,
+                            pkg.version,
+                            dep.rename.as_ref().unwrap_or(&dep.name),
+                            admitted.len(),
+                            dep.name,
+                            dep.name
+                        ));
                     }
-                })
+                }
             }
-        });
+        };
 
         let Some(resolved_id) = resolved_pkg_id else {
             continue;
@@ -614,7 +673,7 @@ fn resolve_dependencies(
     build_deps.sort_by(|a, b| a.package_id.cmp(&b.package_id));
     dev_deps.sort_by(|a, b| a.package_id.cmp(&b.package_id));
 
-    (deps, build_deps, dev_deps)
+    Ok((deps, build_deps, dev_deps))
 }
 
 /// Get a source file path relative to the package directory.
@@ -1054,6 +1113,179 @@ mod tests {
             "{err}"
         );
         assert!(!err.contains(".example"), "{err}");
+    }
+
+    /// One crate that depends on two packages named `forked`, with requirements
+    /// that admit both. What cargo says of each resolved edge tells them apart.
+    #[test]
+    fn same_named_dependencies_each_get_cargo_s_edge() {
+        // A dependency as the manifest has it, and the edge that cargo resolved
+        // it to: the package's owner and cargo's name for the edge.
+        struct Dep {
+            key: &'static str,
+            kind: Option<&'static str>,
+            target: Option<&'static str>,
+            owner: &'static str,
+            edge: &'static str,
+            /// Whose repository the manifest names, if not `owner`'s: a [patch].
+            declares: Option<&'static str>,
+        }
+        let dep = |key, owner, edge| Dep {
+            key,
+            kind: None,
+            target: None,
+            owner,
+            edge,
+            declares: None,
+        };
+        let id_of =
+            |owner: &str| format!("git+https://git.example/{owner}/forked#forked@1.{owner}.0");
+        // `lib_of`: the library's name in each owner's fork.
+        let resolve = |lib_of: [&str; 2], deps: &[Dep]| {
+            let kind_of = |lib: &str| if lib == "archive" { "staticlib" } else { "lib" };
+            let forked = |owner: &str, lib: &str| {
+                serde_json::json!({
+                    "name": "forked", "version": format!("1.{owner}.0"), "id": id_of(owner),
+                    "source": format!("git+https://git.example/{owner}/forked#0123abcd"),
+                    "dependencies": [], "features": {}, "edition": "2021",
+                    "targets": [{
+                        "kind": [kind_of(lib)], "crate_types": [kind_of(lib)], "name": lib,
+                        "src_path": format!("/git/{owner}/src/lib.rs"),
+                    }],
+                    "manifest_path": format!("/git/{owner}/Cargo.toml"),
+                })
+            };
+            let metadata = serde_json::json!({
+                "packages": [forked("0", lib_of[0]), forked("1", lib_of[1]), {
+                    "name": "app", "version": "0.1.0", "id": "path+file:///ws#app@0.1.0",
+                    "source": null,
+                    "dependencies": deps.iter().map(|d| serde_json::json!({
+                        "name": "forked", "req": "*", "kind": d.kind, "target": d.target,
+                        "source": format!(
+                            "git+https://git.example/{}/forked",
+                            d.declares.unwrap_or(d.owner)
+                        ),
+                        "optional": false, "uses_default_features": true, "features": [],
+                        "registry": null, "path": null,
+                        "rename": (d.key != "forked").then_some(d.key),
+                    })).collect::<Vec<_>>(),
+                    "targets": [], "features": {},
+                    "manifest_path": "/ws/Cargo.toml", "edition": "2021",
+                }],
+                "workspace_members": ["path+file:///ws#app@0.1.0"],
+                "resolve": { "root": null, "nodes": [
+                    { "id": id_of("0"), "features": [], "dependencies": [], "deps": [] },
+                    { "id": id_of("1"), "features": [], "dependencies": [], "deps": [] },
+                    {
+                        "id": "path+file:///ws#app@0.1.0", "features": [],
+                        "dependencies": [id_of("0"), id_of("1")],
+                        "deps": deps.iter().map(|d| serde_json::json!({
+                            "name": d.edge, "pkg": id_of(d.owner),
+                            "dep_kinds": [{ "kind": d.kind, "target": d.target }],
+                        })).collect::<Vec<_>>(),
+                    },
+                ]},
+                "target_directory": "/ws/target", "version": 1, "workspace_root": "/ws",
+            });
+            resolve_workspace(&metadata.to_string(), "package = []", &linux_x86_64()).map(|r| {
+                let ids = |deps: &[DepInfo]| {
+                    deps.iter()
+                        .map(|d| (d.rename.clone().unwrap_or_default(), d.package_id.clone()))
+                        .collect::<Vec<_>>()
+                };
+                let app = &r.crates["app"];
+                (ids(&app.dependencies), ids(&app.build_dependencies))
+            })
+        };
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        let both = vec![pair("", "forked 1.0.0"), pair("other", "forked 1.1.0")];
+
+        // one under the package's name, one under a key of its own
+        assert_eq!(
+            resolve(
+                ["forked", "forked"],
+                &[dep("other", "1", "other"), dep("forked", "0", "forked")]
+            ),
+            Ok((both.clone(), vec![]))
+        );
+        // the library's name is unlike the package's, and like the other's key:
+        // both edges are called "other", and the declared repository decides
+        assert_eq!(
+            resolve(
+                ["other", "forked"],
+                &[dep("forked", "0", "other"), dep("other", "1", "other")]
+            ),
+            Ok((both, vec![]))
+        );
+        // a staticlib gives the edge its name like any library
+        assert_eq!(
+            resolve(
+                ["forked", "archive"],
+                &[dep("other", "0", "other"), dep("forked", "1", "archive")]
+            ),
+            Ok((
+                vec![pair("other", "forked 1.0.0"), pair("", "forked 1.1.0")],
+                vec![]
+            ))
+        );
+        // an edge with a name that is not foreseen is not lost
+        assert_eq!(
+            resolve(
+                ["forked", "forked"],
+                &[dep("forked", "0", "unforeseen"), dep("other", "1", "other")]
+            ),
+            Ok((
+                vec![pair("", "forked 1.0.0"), pair("other", "forked 1.1.0")],
+                vec![]
+            ))
+        );
+        // one key, as a normal and as a build dependency
+        let normal = Dep {
+            declares: Some("upstream"),
+            ..dep("forked", "0", "forked")
+        };
+        let build = Dep {
+            kind: Some("build"),
+            declares: Some("upstream"),
+            ..dep("forked", "1", "forked")
+        };
+        assert_eq!(
+            resolve(["forked", "forked"], &[normal, build]),
+            Ok((
+                vec![pair("", "forked 1.0.0")],
+                vec![pair("", "forked 1.1.0")]
+            ))
+        );
+        // one key, for two targets that both hold here
+        let on = |target, owner| Dep {
+            target: Some(target),
+            declares: Some("upstream"),
+            ..dep("forked", owner, "forked")
+        };
+        assert_eq!(
+            resolve(
+                ["forked", "forked"],
+                &[on("cfg(unix)", "0"), on("cfg(target_os = \"linux\")", "1")]
+            ),
+            Ok((
+                vec![pair("", "forked 1.0.0"), pair("", "forked 1.1.0")],
+                vec![]
+            ))
+        );
+        // nothing says: the same, with both patched in for a third repository
+        let patched = |key, owner| Dep {
+            declares: Some("upstream"),
+            ..dep(key, owner, "other")
+        };
+        let err = resolve(
+            ["other", "forked"],
+            &[patched("forked", "0"), patched("other", "1")],
+        )
+        .unwrap_err();
+        assert!(
+            err.starts_with("app 0.1.0: the metadata resolves the dependency \"other\" to 2"),
+            "{err}"
+        );
     }
 
     #[test]

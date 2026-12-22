@@ -16,7 +16,7 @@ use crate::cfg_eval::{matches_target, TargetDescription};
 use crate::feature_resolve::{self, DepFeatureInfo, PackageFeatureInfo};
 use crate::lockfile::{parse_lockfile, parse_toml};
 use crate::registry;
-use crate::resolve::{insert_crate, CrateInfo, DepInfo, SourceInfo, WorkspaceResult};
+use crate::resolve::{insert_crate, CrateInfo, DepInfo, DepLists, SourceInfo, WorkspaceResult};
 
 mod manifest;
 use manifest::{parse_workspace, GitCheckout, ManifestDep, WorkspaceMember};
@@ -127,8 +127,14 @@ pub fn resolve_from_lockfile(
             // Use the workspace member info from parsed Cargo.toml
             workspace_members.insert(member.name.clone(), sid.clone());
 
-            let (dependencies, build_dependencies, dev_dependencies) =
-                resolve_member_deps(member, &pkg.dependencies, &lock_packages, &short_id, target);
+            let (dependencies, build_dependencies, dev_dependencies) = resolve_member_deps(
+                member,
+                &pkg.dependencies,
+                &lock_packages,
+                &short_id,
+                target,
+                true,
+            )?;
 
             insert_crate(
                 &mut crates,
@@ -221,7 +227,8 @@ pub fn resolve_from_lockfile(
                         &short_id,
                         &pkg.dependencies,
                         target,
-                    );
+                    )
+                    .map_err(|e| format!("{} {}, {e}", pkg.name, pkg.version))?;
                     let features = registry::features_for_version(version);
                     (deps, build_deps, features.into_iter().collect())
                 } else if let Some(SourceInfo::Git { url, rev, .. }) = &source_info {
@@ -254,7 +261,8 @@ pub fn resolve_from_lockfile(
                         &lock_packages,
                         &short_id,
                         target,
-                    );
+                        false,
+                    )?;
                     // Re-derive source_info with the sub-path now that we
                     // know which sub-directory holds this crate.
                     let sub_path = member
@@ -315,7 +323,8 @@ pub fn resolve_from_lockfile(
                         &lock_packages,
                         &short_id,
                         target,
-                    );
+                        false,
+                    )?;
                     source_info = Some(SourceInfo::Local {
                         path: member.manifest_dir.clone(),
                     });
@@ -526,8 +535,9 @@ fn resolve_member_deps(
     lock_packages: &[LockPackage],
     short_id: &ShortId,
     target: &TargetDescription,
-) -> (Vec<DepInfo>, Vec<DepInfo>, Vec<DepInfo>) {
-    let resolve_dep_list = |manifest_deps: &[ManifestDep]| -> Vec<DepInfo> {
+    with_dev_dependencies: bool,
+) -> Result<DepLists, String> {
+    let resolve_dep_list = |manifest_deps: &[ManifestDep]| -> Result<Vec<DepInfo>, String> {
         manifest_deps
             .iter()
             .filter(|dep| {
@@ -539,7 +549,7 @@ fn resolve_member_deps(
                 }
                 true
             })
-            .filter_map(|dep| {
+            .filter_map(|dep| -> Option<Result<DepInfo, String>> {
                 // Find the resolved version in the lockfile. Same
                 // disambiguation need as the index path: a workspace
                 // manifest can depend on two majors of one package
@@ -550,8 +560,20 @@ fn resolve_member_deps(
                     .as_deref()
                     .and_then(|r| semver::VersionReq::parse(r).ok())
                     .unwrap_or(semver::VersionReq::STAR);
-                let resolved =
-                    find_lock_dep_by_name_and_req(pkg_name, &req, lock_dep_refs, lock_packages)?;
+                let resolved = match find_lock_dep_by_name_and_req(
+                    pkg_name,
+                    &req,
+                    lock_dep_refs,
+                    lock_packages,
+                ) {
+                    Ok(resolved) => resolved?,
+                    Err(e) => {
+                        return Some(Err(format!(
+                            "{} {}, dependency \"{}\": {e}",
+                            member.name, member.version, dep.name
+                        )))
+                    }
+                };
                 let sid = short_id.get(&resolved.name, &resolved.version);
 
                 // Raw dep key; consumers normalize for --extern themselves.
@@ -561,23 +583,27 @@ fn resolve_member_deps(
                     None
                 };
 
-                Some(DepInfo {
+                Some(Ok(DepInfo {
                     name: pkg_name.to_string(),
                     package_id: sid,
                     rename,
                     uses_default_features: dep.default_features,
                     features: dep.features.clone(),
                     optional: dep.optional,
-                })
+                }))
             })
             .collect()
     };
 
-    let deps = resolve_dep_list(&member.dependencies);
-    let build_deps = resolve_dep_list(&member.build_dependencies);
-    let dev_deps = resolve_dep_list(&member.dev_dependencies);
+    let deps = resolve_dep_list(&member.dependencies)?;
+    let build_deps = resolve_dep_list(&member.build_dependencies)?;
+    let dev_deps = if with_dev_dependencies {
+        resolve_dep_list(&member.dev_dependencies)?
+    } else {
+        Vec::new()
+    };
 
-    (deps, build_deps, dev_deps)
+    Ok((deps, build_deps, dev_deps))
 }
 
 /// Resolve dependencies for an external crate using the registry index.
@@ -587,7 +613,7 @@ fn resolve_index_deps(
     short_id: &ShortId,
     lock_dep_refs: &[String],
     target: &TargetDescription,
-) -> (Vec<DepInfo>, Vec<DepInfo>) {
+) -> Result<(Vec<DepInfo>, Vec<DepInfo>), String> {
     let mut deps = Vec::new();
     let mut build_deps = Vec::new();
 
@@ -618,7 +644,8 @@ fn resolve_index_deps(
         // Name-only matching returns the first of the two lockfile
         // entries for both, collapsing them to one version.
         let req = index_dep.version_requirement();
-        let resolved = find_lock_dep_by_name_and_req(pkg_name, &req, lock_dep_refs, lock_packages);
+        let resolved = find_lock_dep_by_name_and_req(pkg_name, &req, lock_dep_refs, lock_packages)
+            .map_err(|e| format!("dependency \"{}\": {e}", index_dep.name))?;
         let Some(resolved) = resolved else {
             continue;
         };
@@ -654,24 +681,30 @@ fn resolve_index_deps(
     deps.sort_by(|a, b| a.package_id.cmp(&b.package_id));
     build_deps.sort_by(|a, b| a.package_id.cmp(&b.package_id));
 
-    (deps, build_deps)
+    Ok((deps, build_deps))
 }
 
 /// Find a package in the lockfile by name AND semver requirement.
 ///
 /// Name alone is ambiguous when a crate depends on multiple majors of one
 /// package under different renames; only the req disambiguates.
+///
+/// Where the req admits packages from several sources (two forks, a fork and
+/// the registry's own, two local directories), nothing here says which is
+/// meant: the source that the manifest declares is not compared, since that
+/// takes cargo's rules for `[patch]` and URLs. So that is an error.
 fn find_lock_dep_by_name_and_req<'a>(
     name: &str,
     req: &semver::VersionReq,
     dep_refs: &[String],
     all_packages: &'a [LockPackage],
-) -> Option<&'a LockPackage> {
+) -> Result<Option<&'a LockPackage>, String> {
     // A parseable version that doesn't satisfy `req` must NOT fall back to a
     // name match: it means cargo dropped this edge entirely (see test
     // `find_lock_dep_rejects_unsatisfiable_req` for the hyper-0-14 case).
     // Fallback is only for unparseable versions.
     let mut unparseable_fallback = None;
+    let mut found: Option<&LockPackage> = None;
     for dep_ref in dep_refs {
         // Cargo.lock dep refs are `"name"`, `"name version"`, or
         // `"name version (source)"` — every entry in v1 lockfiles, only
@@ -703,10 +736,26 @@ fn find_lock_dep_by_name_and_req<'a>(
         // one, but cargo locks to them (tokio 1.49.0+vendor.1 vs ^1.49).
         let stripped = semver::Version::new(v.major, v.minor, v.patch);
         if req.matches(&v) || req.matches(&stripped) {
-            return Some(pkg);
+            match found {
+                None => found = Some(pkg),
+                Some(first) if std::ptr::eq(first, pkg) => {}
+                // From one registry or repository: the first listed.
+                Some(first) if first.source.is_some() && first.source == pkg.source => {}
+                Some(first) => {
+                    return Err(format!(
+                        "{name} {} and {name} {} both satisfy the requirement \"{req}\" and come \
+                         from different places. Cargo.lock does not say which of them this \
+                         dependency means, and a guess could build the wrong one. If the \
+                         manifest is yours, give the dependency a `version` that only one of \
+                         them satisfies. Otherwise pass `metadata` (README, \"Explicit \
+                         metadata\"), which records cargo's choice.",
+                        first.version, pkg.version
+                    ));
+                }
+            }
         }
     }
-    unparseable_fallback
+    Ok(found.or(unparseable_fallback))
 }
 
 /// Determine the source info for a lockfile package.
@@ -834,8 +883,12 @@ dependencies = [
         let r04 = semver::VersionReq::parse("^0.4.5").unwrap();
         let r1 = semver::VersionReq::parse("^1").unwrap();
 
-        let got04 = find_lock_dep_by_name_and_req("http-body", &r04, &dep_refs, &packages).unwrap();
-        let got1 = find_lock_dep_by_name_and_req("http-body", &r1, &dep_refs, &packages).unwrap();
+        let got04 = find_lock_dep_by_name_and_req("http-body", &r04, &dep_refs, &packages)
+            .unwrap()
+            .unwrap();
+        let got1 = find_lock_dep_by_name_and_req("http-body", &r1, &dep_refs, &packages)
+            .unwrap()
+            .unwrap();
 
         assert_eq!(got04.version, "0.4.6");
         assert_eq!(got1.version, "1.0.1");
@@ -856,7 +909,7 @@ dependencies = [
         let dep_refs = vec!["tokio 1.49.0+vendor.1".to_string()];
         let req = semver::VersionReq::parse("^1.49").unwrap();
 
-        let got = find_lock_dep_by_name_and_req("tokio", &req, &dep_refs, &packages);
+        let got = find_lock_dep_by_name_and_req("tokio", &req, &dep_refs, &packages).unwrap();
         assert_eq!(got.unwrap().version, "1.49.0+vendor.1");
     }
 
@@ -875,7 +928,7 @@ dependencies = [
             "serde 1.0.210 (registry+https://github.com/rust-lang/crates.io-index)".to_string(),
         ];
         let req = semver::VersionReq::parse("^1").unwrap();
-        let got = find_lock_dep_by_name_and_req("serde", &req, &dep_refs, &packages);
+        let got = find_lock_dep_by_name_and_req("serde", &req, &dep_refs, &packages).unwrap();
         assert_eq!(got.map(|p| p.version.as_str()), Some("1.0.210"));
     }
 
@@ -901,7 +954,9 @@ dependencies = [
         // The legacy renamed dep — must NOT match 1.8.1
         let r014 = semver::VersionReq::parse("^0.14.26").unwrap();
         assert!(
-            find_lock_dep_by_name_and_req("hyper", &r014, &dep_refs, &packages).is_none(),
+            find_lock_dep_by_name_and_req("hyper", &r014, &dep_refs, &packages)
+                .unwrap()
+                .is_none(),
             "^0.14 must not fall back to hyper@1.8.1"
         );
 
@@ -910,8 +965,66 @@ dependencies = [
         assert_eq!(
             find_lock_dep_by_name_and_req("hyper", &r1, &dep_refs, &packages)
                 .unwrap()
+                .unwrap()
                 .version,
             "1.8.1"
+        );
+    }
+
+    /// Two packages of one name, both in range: among packages of one source
+    /// the first listed is taken; between sources nothing is.
+    #[test]
+    fn find_lock_dep_refuses_a_choice_between_sources() {
+        let forked = |version: &str, source: Option<&str>| LockPackage {
+            name: "forked".into(),
+            version: version.into(),
+            source: source.map(Into::into),
+            checksum: None,
+            dependencies: vec![],
+        };
+        let crates_io = Some("registry+https://github.com/rust-lang/crates.io-index");
+        let dep_refs = vec!["forked 1.0.0".to_string(), "forked 1.1.0".to_string()];
+        let find = |req: &str, packages: &[LockPackage]| {
+            let req = semver::VersionReq::parse(req).unwrap();
+            find_lock_dep_by_name_and_req("forked", &req, &dep_refs, packages)
+                .map(|found| found.map(|p| p.version.clone()))
+        };
+
+        let two_forks = [
+            forked("1.0.0", Some("git+https://git.example/mac/forked#aaaa")),
+            forked("1.1.0", Some("git+https://git.example/linux/forked#bbbb")),
+        ];
+        for req in [">=1.0, <2.0", "*"] {
+            let err = find(req, &two_forks).unwrap_err();
+            assert!(
+                err.starts_with("forked 1.0.0 and forked 1.1.0 both satisfy"),
+                "{err}"
+            );
+            assert!(!err.contains("git.example"), "{err}");
+        }
+        // Only one of them in range: no choice to make.
+        assert_eq!(find("~1.1", &two_forks), Ok(Some("1.1.0".into())));
+        assert_eq!(find("=1.0.0", &two_forks), Ok(Some("1.0.0".into())));
+
+        assert!(find("1", &[forked("1.0.0", None), forked("1.1.0", crates_io)]).is_err());
+        assert!(find("1", &[forked("1.0.0", None), forked("1.1.0", None)]).is_err());
+        // One package that is listed twice is no choice.
+        assert_eq!(
+            find_lock_dep_by_name_and_req(
+                "forked",
+                &semver::VersionReq::STAR,
+                &["forked 1.0.0".to_string(), "forked 1.0.0".to_string()],
+                &[forked("1.0.0", None), forked("1.1.0", None)],
+            )
+            .map(|found| found.map(|p| p.version.as_str())),
+            Ok(Some("1.0.0"))
+        );
+        assert_eq!(
+            find(
+                "1",
+                &[forked("1.0.0", crates_io), forked("1.1.0", crates_io)]
+            ),
+            Ok(Some("1.0.0".into()))
         );
     }
 
@@ -1405,6 +1518,37 @@ dependencies = ["leaf"]
         let err = resolve(both, "\"2.0.0\"", "\"1.0.0\"", &["2.0.0", "3.0.0"]).unwrap_err();
         assert!(
             err.starts_with("package twin 3.0.0 has no `source`"),
+            "{err}"
+        );
+    }
+
+    /// Two local packages of one name, with nothing in the manifest but their
+    /// paths: either would do for either key. The error names the dependent.
+    #[test]
+    fn a_choice_between_local_packages_is_refused() {
+        let twin = |version: &str| format!("[package]\nname = \"twin\"\nversion = \"{version}\"\n");
+        let err = resolve_files(
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\n\
+                     new = { package = \"twin\", path = \"vendor/new\" }\n\
+                     old = { package = \"twin\", path = \"vendor/old\" }\n",
+                ),
+                ("vendor/new/Cargo.toml", &twin("2.0.0")),
+                ("vendor/old/Cargo.toml", &twin("1.0.0")),
+            ],
+            "version = 4\n\
+             [[package]]\nname = \"app\"\nversion = \"0.1.0\"\n\
+             dependencies = [\"twin 1.0.0\", \"twin 2.0.0\"]\n\
+             [[package]]\nname = \"twin\"\nversion = \"1.0.0\"\n\
+             [[package]]\nname = \"twin\"\nversion = \"2.0.0\"\n",
+        )
+        .unwrap_err();
+        assert!(
+            err.starts_with(
+                "app 0.1.0, dependency \"new\": twin 1.0.0 and twin 2.0.0 both satisfy"
+            ),
             "{err}"
         );
     }
