@@ -68,20 +68,24 @@ impl BuildScriptOutputs {
 /// runs all phases in one shell, so every later `build-rust-crate` invocation
 /// starts in the crate root.
 pub fn locate(config: &BuildConfig) -> Result<(), Box<dyn std::error::Error>> {
-    let dir = match &config.workspace_member {
-        Some(m) if Path::new(m).exists() => {
-            check_declares(Path::new(m), &config.crate_name)?;
-            PathBuf::from(m)
-        }
-        // also if a `src` override is laid out differently
-        _ => {
-            echo_colored(&format!(
-                "Searching for matching Cargo.toml ({} {})",
-                config.crate_name, config.crate_version
-            ));
-            find_matching_cargo_toml(Path::new("."), &config.crate_name, &config.crate_version)?
-        }
+    let search = || {
+        echo_colored(&format!(
+            "Searching for matching Cargo.toml ({} {})",
+            config.crate_name, config.crate_version
+        ));
+        find_matching_cargo_toml(Path::new("."), &config.crate_name, &config.crate_version)
     };
+    let dir = match config.workspace_member.as_deref().map(Path::new) {
+        Some(m) if m.join("Cargo.toml").exists() => {
+            check_declares(m, &config.crate_name)?;
+            Some(m.to_path_buf())
+        }
+        // A `src` override can be laid out differently.
+        Some(m) => search()?.or_else(|| m.exists().then(|| m.to_path_buf())),
+        None => search()?,
+    };
+    // A source without any manifest is built from what the derivation says.
+    let dir = dir.unwrap_or_else(|| ".".into());
     println!("{}", fs::canonicalize(dir)?.display());
     Ok(())
 }
@@ -766,11 +770,12 @@ fn write_flags(path: &str, flags: &[String]) -> Result<(), Box<dyn std::error::E
 /// The one directory reached from `root` whose manifest could be that of the
 /// package `crate_name` at `crate_version`. For a registry crate that is `root`.
 /// Several are an error, since nothing in the sources says which is meant.
+/// `None` if there is no manifest at all.
 fn find_matching_cargo_toml(
     root: &Path,
     crate_name: &str,
     crate_version: &str,
-) -> Result<PathBuf, Box<dyn std::error::Error>> {
+) -> Result<Option<PathBuf>, Box<dyn std::error::Error>> {
     // Whether the manifest could be the package's, and if so, whether it says so.
     let could_be_the_package = |manifest: &Path| -> Option<bool> {
         // What cannot be understood here, and cargo may understand, could be any
@@ -803,9 +808,8 @@ fn find_matching_cargo_toml(
 
     let mut manifests = walk_files(root)?;
     manifests.retain(|entry| entry.file_name() == Some(std::ffi::OsStr::new("Cargo.toml")));
-    // A source without any manifest is built from what the derivation says.
     if manifests.is_empty() {
-        return Ok(root.to_path_buf());
+        return Ok(None);
     }
 
     let mut found: Vec<(PathBuf, bool)> = manifests
@@ -826,7 +830,7 @@ fn find_matching_cargo_toml(
              `workspace_member` to the package's directory, relative to the source's root."
         )
         .into()),
-        [_] => Ok(found.remove(0).0),
+        [_] => Ok(Some(found.remove(0).0)),
         several => Err(format!(
             "{} directories hold a Cargo.toml that could be {crate_name} {crate_version}: {}. Set \
              `workspace_member` to the one that is meant, relative to the source's root.",
@@ -1245,19 +1249,19 @@ mod tests {
         };
         let find = |version: &str| {
             find_matching_cargo_toml(&tmp, "dep", version)
-                .map(|d| d.strip_prefix(&tmp).unwrap().display().to_string())
+                .map(|d| d.map(|d| d.strip_prefix(&tmp).unwrap().display().to_string()))
                 .map_err(|e| e.to_string().replace(&tmp.display().to_string(), ""))
         };
 
         // no manifest at all
-        assert_eq!(find("1.0.0"), Ok(String::new()));
+        assert_eq!(find("1.0.0"), Ok(None));
 
         write("", "[workspace]\nmembers = [\"a\"]\n");
         write("a", &package("dep", "\"1.0.0\""));
         write("b/c", &package("dep", "\" 2.0.0 \""));
         write("e", &package("other", "\"1.0.0\""));
-        assert_eq!(find("1.0.0"), Ok("a".to_string()));
-        assert_eq!(find("2.0.0"), Ok("b/c".to_string()));
+        assert_eq!(find("1.0.0"), Ok(Some("a".to_string())));
+        assert_eq!(find("2.0.0"), Ok(Some("b/c".to_string())));
         assert!(check_declares(&tmp.join("a"), "dep").is_ok());
         assert!(check_declares(&tmp, "dep").is_err());
         let err = find("4.0.0").unwrap_err();
@@ -1267,16 +1271,16 @@ mod tests {
         );
         // no version is 0.0.0; [project] is [package]'s old name
         write("f", "[package]\nname = \"dep\"\n");
-        assert_eq!(find("0.0.0"), Ok("f".to_string()));
+        assert_eq!(find("0.0.0"), Ok(Some("f".to_string())));
         write(
             "g",
             &package("dep", "\"5.0.0\"").replace("[package]", "[project]"),
         );
-        assert_eq!(find("5.0.0"), Ok("g".to_string()));
+        assert_eq!(find("5.0.0"), Ok(Some("g".to_string())));
 
         // one directory under two names is one directory
         symlink("a", tmp.join("link-to-a")).unwrap();
-        assert_eq!(find("1.0.0"), Ok("a".to_string()));
+        assert_eq!(find("1.0.0"), Ok(Some("a".to_string())));
 
         write("z", &package("dep", "\"1.0.0\""));
         let err = find("1.0.0").unwrap_err();
@@ -1287,7 +1291,7 @@ mod tests {
 
         // the root itself, alone and beside a copy below it
         write("", &package("dep", "\"7.0.0\""));
-        assert_eq!(find("7.0.0"), Ok(String::new()));
+        assert_eq!(find("7.0.0"), Ok(Some(String::new())));
         write("below", &package("dep", "\"7.0.0\""));
         let err = find("7.0.0").unwrap_err();
         assert!(
@@ -1297,7 +1301,7 @@ mod tests {
 
         // what is no TOML cannot be the package's; what only cargo may understand can
         write("no-toml", "not = [toml");
-        assert_eq!(find("5.0.0"), Ok("g".to_string()));
+        assert_eq!(find("5.0.0"), Ok(Some("g".to_string())));
         write("wide", "[unused]\nwide = 99999999999999999999\n");
         let err = find("5.0.0").unwrap_err();
         assert!(err.contains("dep 5.0.0: /g, /wide."), "{err}");
@@ -1312,7 +1316,7 @@ mod tests {
 
         // an inherited version can be any
         write("inheriting", &package("dep", "{ workspace = true }"));
-        assert_eq!(find("8.0.0"), Ok("inheriting".to_string()));
+        assert_eq!(find("8.0.0"), Ok(Some("inheriting".to_string())));
         let err = find("2.0.0").unwrap_err();
         assert!(
             err.starts_with(
