@@ -388,11 +388,18 @@ let
       # source.path is absolute (e.g. /nix/store/.../harmonia/harmonia-client)
       # workspaceRoot is absolute (e.g. /nix/store/.../harmonia)
       workspaceRoot = resolved.workspaceRoot;
-      sourcePath = crateInfo.source.path or workspaceRoot;
+      sourcePath =
+        crateInfo.source.path
+          or (throw "cargo-nix-plugin: ${crateInfo.crateName} is from an unsupported kind of source");
       # Strip workspace root prefix to get relative path (e.g. "harmonia-client")
       relPath = lib.removePrefix (workspaceRoot + "/") sourcePath;
       isSubdir = relPath != sourcePath && relPath != "";
-      ls = localSrc (if isSubdir then relPath else "");
+      inWorkspace = lib.hasPrefix (workspaceRoot + "/") (sourcePath + "/");
+      ls = lib.throwIfNot (inWorkspace || allowExternalPathDeps) ''
+        cargo-nix-plugin: ${crateInfo.crateName} at ${sourcePath} is outside the
+        workspace root ${workspaceRoot}, which would be built in its place. Move it
+        into the workspace, or supply its `src` and set `allowExternalPathDeps`.
+      '' (localSrc (if isSubdir then relPath else ""));
     in
     if sourceType == "local" then
       # Accept legacy `localSrc` overrides that return a bare path/derivation.
