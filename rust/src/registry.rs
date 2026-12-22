@@ -198,10 +198,9 @@ impl RegistryReplacements {
         }
     }
 
-    /// Refuses an index entry read in place of the Cargo.lock `source`'s own
-    /// whose checksum, `served`, is not `locked`, the lockfile's for that package,
-    /// or when the lockfile gives none. `cargo --locked` refuses both from any
-    /// index; here an entry of the registry's own index is not checked.
+    /// Refuses an index entry whose checksum, `served`, is not `locked`, the
+    /// lockfile's for that package. An entry read in place of the Cargo.lock
+    /// `source`'s own is also refused when the lockfile gives none.
     pub fn check_checksum(
         &self,
         source: Option<&str>,
@@ -210,8 +209,12 @@ impl RegistryReplacements {
     ) -> Result<(), String> {
         let note = self.note_for(source);
         match locked.filter(|c| !c.is_empty() && *c != "<none>") {
-            _ if note.is_empty() => Ok(()),
             Some(locked) if served.eq_ignore_ascii_case(locked) => Ok(()),
+            None if note.is_empty() => Ok(()),
+            Some(locked) if note.is_empty() => Err(format!(
+                "that index, or its cache in the cargo home, has the checksum {served}, but \
+                 Cargo.lock has {locked}"
+            )),
             Some(locked) => Err(format!(
                 "that index{note} has the checksum {served}, but Cargo.lock has {locked}: point \
                  the replace-with at an index that serves that registry's crates, or remove it"
@@ -1807,7 +1810,7 @@ index = "https://git.example/index"
     }
 
     #[test]
-    fn test_replaced_read_is_checked_against_the_lockfiles_checksum() {
+    fn test_index_entry_is_checked_against_the_lockfiles_checksum() {
         let tmp = tempfile::tempdir().unwrap();
         let (workspace, home) = (tmp.path().join("workspace"), tmp.path().join("home"));
         std::fs::create_dir_all(workspace.join("src")).unwrap();
@@ -1862,7 +1865,9 @@ index = "https://git.example/index"
         assert!(differs.contains("but Cargo.lock has 1111"), "{differs}");
         let absent = resolve(None, &replaced).unwrap_err();
         assert!(absent.contains("but Cargo.lock has none"), "{absent}");
-        assert_eq!(resolve(Some(&ones), &none), Ok(()));
+        assert_eq!(resolve(Some(&zeros), &none), Ok(()));
+        let differs = resolve(Some(&ones), &none).unwrap_err();
+        assert!(differs.contains("but Cargo.lock has 1111"), "{differs}");
         assert_eq!(resolve(None, &none), Ok(()));
     }
 
