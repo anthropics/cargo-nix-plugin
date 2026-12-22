@@ -93,7 +93,7 @@ pub fn run(config: &mut BuildConfig) -> Result<(), Box<dyn std::error::Error>> {
             })?;
             lib_extern.extend_from_slice(&[
                 "--extern".into(),
-                format!("{crate_name}=target/deps/{artifact}"),
+                format!("{crate_name}={}/lib/{artifact}", config.reusable_root_lib),
             ]);
         }
     } else if let Some(lib_src) = &lib_src {

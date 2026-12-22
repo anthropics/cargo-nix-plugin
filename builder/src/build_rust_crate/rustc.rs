@@ -30,7 +30,13 @@ pub fn find_by_metadata(dir: &str, metadata: &str) -> Option<String> {
 
 /// `--extern NAME=PATH` pairs from deps' `crate-metadata.json`. NAME is the
 /// rename alias if any, else the dep's own lib_name. Non-linkable deps skipped.
-pub fn dep_extern_args(deps: &[super::config::DepExtern], dir: &str) -> Vec<String> {
+///
+/// PATH is the artifact in the dependency's own output. The directory that
+/// `-L dependency=` names holds links to the artifacts of the whole closure
+/// by file name alone, so a path into it would mean whichever crate of the
+/// closure was linked last under that file name. rustc checks what it looks
+/// up there against a recorded hash; what `--extern` names, it takes as given.
+pub fn dep_extern_args(deps: &[super::config::DepExtern]) -> Vec<String> {
     let mut out = Vec::with_capacity(deps.len() * 2);
     // `noprelude:` needs -Z unstable-options (custom-std workflows).
     if deps.iter().any(|d| d.stdlib) {
@@ -72,7 +78,7 @@ pub fn dep_extern_args(deps: &[super::config::DepExtern], dir: &str) -> Vec<Stri
         };
         let prefix = if dep.stdlib { "noprelude:" } else { "" };
         out.push("--extern".into());
-        out.push(format!("{prefix}{name}={dir}/{art}"));
+        out.push(format!("{prefix}{name}={}/lib/{art}", dep.lib_out));
     }
     out
 }
@@ -149,7 +155,7 @@ impl RustcFlags {
     pub fn new(config: &BuildConfig, bso: &BuildScriptOutputs) -> Self {
         let mut base = base_rustc_flags(config);
 
-        base.extend(dep_extern_args(&config.dep_externs, "target/deps"));
+        base.extend(dep_extern_args(&config.dep_externs));
 
         for f in &config.crate_features {
             base.extend_from_slice(&["--cfg".into(), format!("feature=\"{f}\"")]);
