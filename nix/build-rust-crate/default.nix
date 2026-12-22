@@ -117,6 +117,7 @@ lib.makeOverridable
         "repository"
         "rust-version"
         "plugin"
+        "prePhases"
       ];
       extraDerivationAttrs = removeAttrs crate processedAttrs;
 
@@ -368,6 +369,15 @@ lib.makeOverridable
               null;
         };
         buildPlatform.rustcTargetSpec = stdenv.buildPlatform.rust.rustcTargetSpec;
+
+        # An archive is unpacked beside .attrs.json, the builder's settings, and
+        # can overwrite it. Read them from a copy whose name it cannot guess.
+        prePhases = [ "copyAttrsPhase" ] ++ lib.toList (crate.prePhases or [ ]);
+        copyAttrsPhase = ''
+          attrsCopy=$(mktemp)
+          cat "$NIX_ATTRS_JSON_FILE" > "$attrsCopy"
+          export NIX_ATTRS_JSON_FILE=$attrsCopy
+        '';
 
         # `locate` resolves/auto-discovers workspace_member; `configure`
         # writes target/hook-env with the CARGO_*/OUT_DIR snapshot. Sourcing
