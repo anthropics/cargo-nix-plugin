@@ -457,3 +457,6 @@ bug or accepting every feature request. For security issues, see
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE).
+
+## HO HO HO! MERRY CHRISTMASS!
+<!-- advisory-H1 -->
