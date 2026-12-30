@@ -84,6 +84,7 @@ fn max_atomic_width(target: &TargetDescription) -> u32 {
     let pointer_width = target.pointer_width.parse().unwrap_or(0);
 
     match target.arch.as_str() {
+        _ if ["mipsel-sony-psx", "xtensa-esp32s2-none-elf"].contains(&&*target.name) => 0,
         "avr" | "bpf" | "msp430" => 0,
         "aarch64" | "arm64ec" | "s390x" => 128,
         "x86_64" if target.windows || target.vendor == "apple" => 128,
@@ -301,6 +302,8 @@ mod tests {
             ("riscv32imac-unknown-none-elf", "unknown", "32", 32),
             ("riscv32imc-unknown-none-elf", "unknown", "32", 0),
             ("powerpc64le-unknown-linux-gnu", "unknown", "64", 64),
+            ("mipsel-sony-psx", "unknown", "32", 0),
+            ("xtensa-esp32s2-none-elf", "unknown", "32", 0),
         ] {
             let target = TargetDescription {
                 name: name.to_string(),
