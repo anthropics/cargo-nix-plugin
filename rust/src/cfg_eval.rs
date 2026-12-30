@@ -61,10 +61,53 @@ pub fn target_cfgs(target: &TargetDescription) -> Vec<Cfg> {
     if target.windows {
         cfgs.push(Cfg::Name(ident("windows")));
     }
+    let max_atomic = max_atomic_width(target);
+    for width in ["8", "16", "32", "64", "128"] {
+        if width.parse().is_ok_and(|w: u32| w <= max_atomic) {
+            cfgs.push(Cfg::KeyPair(ident("target_has_atomic"), width.into()));
+        }
+        if max_atomic > 0 && width == target.pointer_width {
+            cfgs.push(Cfg::KeyPair(ident("target_has_atomic"), "ptr".into()));
+        }
+    }
     for name in &target.extra_cfgs {
         cfgs.push(Cfg::Name(ident(name)));
     }
     cfgs
+}
+
+/// Widest atomic of the target in bits, 0 if it has none. Follows
+/// `max_atomic_width` and `atomic_cas` in rustc's target specs.
+fn max_atomic_width(target: &TargetDescription) -> u32 {
+    let cpu = target.name.split('-').next().unwrap_or_default();
+    let is_cpu = |prefixes: &[&str]| prefixes.iter().any(|p| cpu.starts_with(p));
+    let pointer_width = target.pointer_width.parse().unwrap_or(0);
+
+    match target.arch.as_str() {
+        "avr" | "bpf" | "msp430" => 0,
+        "aarch64" | "arm64ec" | "s390x" => 128,
+        "x86_64" if target.windows || target.vendor == "apple" => 128,
+        "x86" | "x86_64" | "wasm32" => 64,
+        "arm" => {
+            let is_old = is_cpu(&["armv4t", "armv5te", "thumbv4t", "thumbv5te", "thumbv6m"]);
+            if is_old && target.name.contains("-none") {
+                0
+            } else if is_old
+                || is_cpu(&["armv6k", "thumbv6", "thumbv7m", "thumbv7em", "thumbv8m"])
+                || target.name == "arm-linux-androideabi"
+            {
+                32
+            } else {
+                64
+            }
+        }
+        // RISC-V has atomics with the "a" extension, which "g" includes. Not by
+        // `arch`, as lib/default.nix has no name for riscv32.
+        _ => match (cpu.strip_prefix("riscv32")).or_else(|| cpu.strip_prefix("riscv64")) {
+            Some(isa) if !isa.is_empty() && !isa.contains(['a', 'g']) => 0,
+            _ => pointer_width,
+        },
+    }
 }
 
 /// Evaluate whether a Platform (cfg expression or named triple) matches the target.
@@ -228,5 +271,52 @@ mod tests {
     fn cfg_target_abi_does_not_match_wrong_value() {
         let platform = Platform::from_str("cfg(target_abi = \"eabihf\")").unwrap();
         assert!(!matches_target(&platform, &linux_x86_64()));
+    }
+
+    fn has_atomic(width: &str, target: &TargetDescription) -> bool {
+        let cfg = format!("cfg(target_has_atomic = \"{width}\")");
+        matches_target(&Platform::from_str(&cfg).unwrap(), target)
+    }
+
+    /// ark-ec 0.6 takes `ahash` where all of these are set, and `fnv` elsewhere.
+    #[test]
+    fn cfg_target_has_atomic_x86_64() {
+        for width in ["8", "16", "32", "64", "ptr"] {
+            assert!(has_atomic(width, &linux_x86_64()), "{width}");
+        }
+        assert!(!has_atomic("128", &linux_x86_64()));
+    }
+
+    /// Expected widths are from `rustc --print cfg --target <name>`.
+    #[test]
+    fn cfg_target_has_atomic_by_target() {
+        for (name, arch, pointer_width, widest) in [
+            ("aarch64-unknown-linux-gnu", "aarch64", "64", 128),
+            ("i686-unknown-linux-gnu", "x86", "32", 64),
+            ("armv7-unknown-linux-gnueabihf", "arm", "32", 64),
+            ("armv5te-unknown-linux-gnueabi", "arm", "32", 32),
+            ("thumbv7em-none-eabihf", "arm", "32", 32),
+            ("thumbv6m-none-eabi", "arm", "32", 0),
+            ("riscv64gc-unknown-linux-gnu", "riscv64", "64", 64),
+            ("riscv32imac-unknown-none-elf", "unknown", "32", 32),
+            ("riscv32imc-unknown-none-elf", "unknown", "32", 0),
+            ("powerpc64le-unknown-linux-gnu", "unknown", "64", 64),
+        ] {
+            let target = TargetDescription {
+                name: name.to_string(),
+                arch: arch.to_string(),
+                pointer_width: pointer_width.to_string(),
+                ..linux_x86_64()
+            };
+            for width in [8, 16, 32, 64, 128] {
+                let expected = width <= widest;
+                assert_eq!(
+                    has_atomic(&width.to_string(), &target),
+                    expected,
+                    "{name} {width}"
+                );
+            }
+            assert_eq!(has_atomic("ptr", &target), widest > 0, "{name} ptr");
+        }
     }
 }
