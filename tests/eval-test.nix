@@ -44,6 +44,95 @@ let
     !(builtins.elem id memberIds) && builtins.length (result.crates.${id}.devDependencies or [ ]) > 0
   ) (builtins.attrNames result.crates);
 
+  # A package with one dependency for targets with 64-bit atomics, and one for
+  # the others.
+  atomics =
+    let
+      package = name: dependencies: {
+        inherit name dependencies;
+        id = "path+file:///ws/${name}#0.1.0";
+        version = "0.1.0";
+        source = null;
+        targets = [ ];
+        features = { };
+        manifest_path = "/ws/${name}/Cargo.toml";
+      };
+      dependency = name: cfg: {
+        inherit name;
+        source = null;
+        req = "*";
+        kind = null;
+        rename = null;
+        optional = false;
+        uses_default_features = true;
+        features = [ ];
+        target = cfg;
+        registry = null;
+        path = "/ws/${name}";
+      };
+      native = package "native" [ ];
+      fallback = package "fallback" [ ];
+      root = package "root" [
+        (dependency "native" "cfg(target_has_atomic = \"64\")")
+        (dependency "fallback" "cfg(not(target_has_atomic = \"64\"))")
+      ];
+      nodeDep = pkg: cfg: {
+        inherit (pkg) name;
+        pkg = pkg.id;
+        dep_kinds = [
+          {
+            kind = null;
+            target = cfg;
+          }
+        ];
+      };
+    in
+    builtins.resolveCargoWorkspace {
+      inherit target;
+      cargoLock = "package = []";
+      metadata = builtins.toJSON {
+        packages = [
+          root
+          native
+          fallback
+        ];
+        resolve = {
+          root = root.id;
+          nodes = [
+            {
+              inherit (root) id;
+              dependencies = [
+                native.id
+                fallback.id
+              ];
+              deps = [
+                (nodeDep native "cfg(target_has_atomic = \"64\")")
+                (nodeDep fallback "cfg(not(target_has_atomic = \"64\"))")
+              ];
+              features = [ ];
+            }
+            {
+              inherit (native) id;
+              dependencies = [ ];
+            }
+            {
+              inherit (fallback) id;
+              dependencies = [ ];
+            }
+          ];
+        };
+        workspace_members = [
+          root.id
+          native.id
+          fallback.id
+        ];
+        workspace_root = "/ws";
+        target_directory = "/ws/target";
+        version = 1;
+      };
+    };
+  atomicsDeps = map (d: d.name) atomics.crates.${atomics.workspaceMembers.root}.dependencies;
+
   assertions = [
     {
       name = "api-level";
@@ -88,6 +177,11 @@ let
       name = "external-crate-no-dev-deps";
       ok = builtins.length externalWithDevDeps == 0;
       msg = "external crates should have no devDependencies, found ${toString (builtins.length externalWithDevDeps)} with dev deps";
+    }
+    {
+      name = "target-has-atomic";
+      ok = atomicsDeps == [ "native" ];
+      msg = "x86_64 has 64-bit atomics, so root should only have native, got ${toString atomicsDeps}";
     }
   ];
 
